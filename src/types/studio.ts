@@ -1,4 +1,4 @@
-export type WorkspaceTab = 'reference' | 'editor' | 'micromimicry' | 'transitions' | 'versions';
+export type WorkspaceTab = 'reference' | 'editor' | 'micromimicry' | 'transitions' | 'player' | 'versions';
 
 export type KeyformStage = 'start' | 'mid' | 'target';
 

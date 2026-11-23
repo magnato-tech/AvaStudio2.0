@@ -30,14 +30,17 @@ import {
   formatFirestoreError,
   getActiveFirebaseConfig,
   loadProjectFromFirestore,
+  publishCharacterToFirestore,
   saveLocalFirebaseConfig,
   saveProjectToFirestore,
 } from './storage/firestoreDb';
+import { validateMeshTopology } from './engine/mathMesh';
 import { TopBar } from './components/TopBar';
 import { ReferenceWorkspace } from './components/ReferenceWorkspace';
 import { ArtMeshEditor } from './components/ArtMeshEditor';
 import { MicromimicryWorkspace } from './components/MicromimicryWorkspace';
 import { PoseTransitionsWorkspace } from './components/PoseTransitionsWorkspace';
+import { AvaPlayerSimulatorWorkspace } from './components/AvaPlayerSimulatorWorkspace';
 import { VersionsWorkspace } from './components/VersionsWorkspace';
 
 const MAX_HISTORY = 40;
@@ -171,6 +174,9 @@ export default function App() {
   const toastTimerRef = useRef<number | null>(null);
   const skipNextCloudSaveRef = useRef<boolean>(false);
   const [firestoreConfigVersion, setFirestoreConfigVersion] = useState<number>(0);
+  const [publishedMap, setPublishedMap] = useState<
+    Record<string, { version: number; publishedAt: string }>
+  >({});
 
   const [firestoreSync, setFirestoreSync] = useState<FirestoreSyncState>(() => {
     const { config, source } = getActiveFirebaseConfig();
@@ -834,6 +840,55 @@ export default function App() {
     }
   }, [notify, project.id]);
 
+  const handlePublishToAvaChess = useCallback(async () => {
+    const { config } = getActiveFirebaseConfig();
+    if (!config) {
+      notify('Koble til Firestore først før publisering til AvaChess.');
+      return;
+    }
+    // Validate eye mesh topology across all poses before publishing to production
+    for (const p of project.poses) {
+      const rRep = validateMeshTopology(
+        p.rig.rightEye.blink.points,
+        p.rig.rightEye.blink.triangles,
+        p.rig.rightEye.blink.useMidKeyform
+      );
+      const lRep = validateMeshTopology(
+        p.rig.leftEye.blink.points,
+        p.rig.leftEye.blink.triangles,
+        p.rig.leftEye.blink.useMidKeyform
+      );
+      if (!rRep.valid || !lRep.valid) {
+        notify(`Publisering stoppet: «${p.label}» har trekantinversjon i øyelokk-mesh.`);
+        return;
+      }
+    }
+    setFirestoreSync((prev) => ({ ...prev, status: 'saving', errorMessage: null }));
+    try {
+      const manifest = await publishCharacterToFirestore(project, config);
+      setPublishedMap((prev) => ({
+        ...prev,
+        [project.id]: {
+          version: manifest.publishedVersion,
+          publishedAt: manifest.publishedAt,
+        },
+      }));
+      setFirestoreSync((prev) => ({
+        ...prev,
+        status: 'synced',
+        lastSyncedAt: manifest.publishedAt,
+        errorMessage: null,
+      }));
+      notify(
+        `Publiserte «${project.name}» v${manifest.publishedVersion} til ava_published_characters for AvaChess!`
+      );
+    } catch (err) {
+      const message = formatFirestoreError(err);
+      setFirestoreSync((prev) => ({ ...prev, status: 'error', errorMessage: message }));
+      notify(`Publisering feilet: ${message}`);
+    }
+  }, [notify, project]);
+
   return (
     <div className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#F1F4F8] overflow-hidden">
       <TopBar
@@ -915,6 +970,8 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'player' && <AvaPlayerSimulatorWorkspace character={project} />}
+
         {activeTab === 'versions' && (
           <VersionsWorkspace
             project={project}
@@ -923,6 +980,8 @@ export default function App() {
             onDisconnectFirestore={handleDisconnectFirestore}
             onSyncToFirestoreNow={handleSyncToFirestoreNow}
             onPullFromFirestoreNow={handlePullFromFirestoreNow}
+            onPublishToAvaChess={handlePublishToAvaChess}
+            publishedInfo={publishedMap[project.id] ?? null}
             onSaveVersion={handleSaveVersion}
             onRestoreVersion={handleRestoreVersion}
             onDeleteVersion={handleDeleteVersion}

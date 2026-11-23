@@ -29,6 +29,8 @@ interface VersionsWorkspaceProps {
   onDisconnectFirestore: () => void;
   onSyncToFirestoreNow: () => Promise<void>;
   onPullFromFirestoreNow: () => Promise<void>;
+  onPublishToAvaChess: () => Promise<void>;
+  publishedInfo: { version: number; publishedAt: string } | null;
   onSaveVersion: (name: string, note: string) => void;
   onRestoreVersion: (version: SavedVersion) => void;
   onDeleteVersion: (versionId: string) => void;
@@ -59,6 +61,8 @@ export function VersionsWorkspace({
   onDisconnectFirestore,
   onSyncToFirestoreNow,
   onPullFromFirestoreNow,
+  onPublishToAvaChess,
+  publishedInfo,
   onSaveVersion,
   onRestoreVersion,
   onDeleteVersion,
@@ -366,6 +370,17 @@ export function VersionsWorkspace({
                 >
                   <CloudDownload className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
                   Hent fra Firestore
+                </button>
+                <button
+                  type="button"
+                  disabled={firestoreSync.status === 'saving' || firestoreSync.status === 'connecting'}
+                  onClick={() => void onPublishToAvaChess()}
+                  title="Valider topologi og publiser frosset produksjonsversjon til ava_published_characters for AvaChess"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium bg-[#22C55E]/15 hover:bg-[#22C55E]/25 text-[#22C55E] border border-[#22C55E]/40 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  Publiser til AvaChess
+                  {publishedInfo ? ` (v${publishedInfo.version})` : ''}
                 </button>
                 {firestoreSync.source === 'local' && (
                   <button

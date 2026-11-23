@@ -21,6 +21,7 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string }[] = [
   { id: 'editor', label: 'ArtMesh-editor' },
   { id: 'micromimicry', label: 'Mikromimikk' },
   { id: 'transitions', label: 'Overganger' },
+  { id: 'player', label: 'Ava Player' },
   { id: 'versions', label: 'Versjoner' },
 ];
 

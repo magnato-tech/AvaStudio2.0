@@ -42,7 +42,19 @@ export interface FirestoreSyncState {
 
 const LOCAL_CONFIG_KEY = 'ava_studio_firebase_config_v1';
 const DEFAULT_COLLECTION = 'ava_studio_projects';
+const PUBLISHED_COLLECTION = 'ava_published_characters';
 const APP_INSTANCE_NAME = 'ava-studio-firestore';
+
+export interface PublishedCharacterManifest {
+  id: string;
+  name: string;
+  schemaVersion: string;
+  publishedVersion: number;
+  publishedAt: string;
+  defaultPoseId: string;
+  poseIds: string[];
+  transitionIds: string[];
+}
 
 let cachedApp: FirebaseApp | null = null;
 let cachedDb: Firestore | null = null;
@@ -427,4 +439,125 @@ export async function saveSinglePoseToFirestore(
   const db = await getFirestoreClient(config);
   const colName = config.collectionName || DEFAULT_COLLECTION;
   await setDoc(doc(db, colName, projectId, 'poses', pose.id), stripUndefined(pose));
+}
+
+/**
+ * Reads ONLY the 1 KB published manifest document for a character (1 Firestore read).
+ */
+export async function loadPublishedManifestFromFirestore(
+  characterId: string,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<PublishedCharacterManifest | null> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config) return null;
+  const db = await getFirestoreClient(config);
+  const snap = await getDoc(doc(db, PUBLISHED_COLLECTION, characterId));
+  if (!snap.exists()) return null;
+  return snap.data() as PublishedCharacterManifest;
+}
+
+/**
+ * Loads the full published character (manifest + poses + transitions) from `ava_published_characters`.
+ */
+export async function loadPublishedCharacterFromFirestore(
+  characterId: string,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<{ manifest: PublishedCharacterManifest; project: CharacterProject } | null> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config) return null;
+
+  const manifest = await loadPublishedManifestFromFirestore(characterId, config);
+  if (!manifest) return null;
+
+  const db = await getFirestoreClient(config);
+  const [posesSnap, transitionsSnap] = await Promise.all([
+    getDocs(collection(db, PUBLISHED_COLLECTION, characterId, 'poses')),
+    getDocs(collection(db, PUBLISHED_COLLECTION, characterId, 'transitions')),
+  ]);
+
+  const poseMap = new Map<string, BasePose>();
+  posesSnap.forEach((d) => {
+    const data = d.data() as BasePose;
+    if (data && data.id) poseMap.set(data.id, data);
+  });
+
+  const orderedPoses: BasePose[] = [];
+  for (const pid of manifest.poseIds ?? []) {
+    const found = poseMap.get(pid);
+    if (found) {
+      orderedPoses.push(found);
+      poseMap.delete(pid);
+    }
+  }
+  poseMap.forEach((p) => orderedPoses.push(p));
+  if (orderedPoses.length === 0) return null;
+
+  const transitions: PoseTransition[] = [];
+  transitionsSnap.forEach((d) => {
+    const data = d.data() as PoseTransition;
+    if (data && data.id) transitions.push(data);
+  });
+
+  return {
+    manifest,
+    project: {
+      schemaVersion: manifest.schemaVersion,
+      id: manifest.id,
+      name: manifest.name,
+      updatedAt: manifest.publishedAt,
+      defaultPoseId: manifest.defaultPoseId || orderedPoses[0].id,
+      activePoseId: manifest.defaultPoseId || orderedPoses[0].id,
+      poses: orderedPoses,
+      transitions,
+      versions: [],
+    },
+  };
+}
+
+/**
+ * Publishes a validated production snapshot of a CharacterProject to `ava_published_characters/{characterId}`,
+ * incrementing `publishedVersion` so AvaChess clients detect the update via a single manifest read.
+ */
+export async function publishCharacterToFirestore(
+  project: CharacterProject,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<PublishedCharacterManifest> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config) {
+    throw new Error('Firestore er ikke konfigurert.');
+  }
+
+  const db = await getFirestoreClient(config);
+  const characterId = project.id || 'ava-character-01';
+  const existing = await loadPublishedManifestFromFirestore(characterId, config).catch(() => null);
+  const nextVersion = (existing?.publishedVersion ?? 0) + 1;
+  const publishedAt = new Date().toISOString();
+
+  const manifest: PublishedCharacterManifest = {
+    id: characterId,
+    name: project.name,
+    schemaVersion: project.schemaVersion,
+    publishedVersion: nextVersion,
+    publishedAt,
+    defaultPoseId: project.defaultPoseId ?? project.poses[0]?.id ?? 'pose_a_contact',
+    poseIds: project.poses.map((p) => p.id),
+    transitionIds: (project.transitions ?? []).map((t) => t.id),
+  };
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, PUBLISHED_COLLECTION, characterId), stripUndefined(manifest));
+
+  for (const pose of project.poses) {
+    batch.set(doc(db, PUBLISHED_COLLECTION, characterId, 'poses', pose.id), stripUndefined(pose));
+  }
+
+  for (const tr of project.transitions ?? []) {
+    batch.set(
+      doc(db, PUBLISHED_COLLECTION, characterId, 'transitions', tr.id),
+      stripUndefined(tr)
+    );
+  }
+
+  await batch.commit();
+  return manifest;
 }
