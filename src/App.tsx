@@ -1,0 +1,949 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BasePose,
+  CharacterProject,
+  PoseTransition,
+  SavedVersion,
+  WorkspaceTab,
+} from './types/studio';
+import {
+  createDefaultProject,
+  createNewPoseFromTemplate,
+  ensureMultiPoseProject,
+  SCHEMA_VERSION,
+} from './engine/defaultProject';
+import {
+  createDefaultLucasProject,
+  createNewCharacterProject,
+} from './engine/lucasPresets';
+import { triangulateElementContour } from './engine/elementMesh';
+import { LoadedPoseAssets, loadPoseAssets, refreshIrisStamps } from './engine/sheetSlicer';
+import {
+  clearProjectLocalDb,
+  loadWorkspaceFromLocalDb,
+  saveWorkspaceToLocalDb,
+} from './storage/projectDb';
+import {
+  clearLocalFirebaseConfig,
+  FirebaseStoredConfig,
+  FirestoreSyncState,
+  formatFirestoreError,
+  getActiveFirebaseConfig,
+  loadProjectFromFirestore,
+  saveLocalFirebaseConfig,
+  saveProjectToFirestore,
+} from './storage/firestoreDb';
+import { TopBar } from './components/TopBar';
+import { ReferenceWorkspace } from './components/ReferenceWorkspace';
+import { ArtMeshEditor } from './components/ArtMeshEditor';
+import { MicromimicryWorkspace } from './components/MicromimicryWorkspace';
+import { PoseTransitionsWorkspace } from './components/PoseTransitionsWorkspace';
+import { VersionsWorkspace } from './components/VersionsWorkspace';
+
+const MAX_HISTORY = 40;
+
+const LEGACY_HAIR_LOCK_R_CONTOUR: Record<string, { x: number; y: number }> = {
+  el_hair_lock_r_p0: { x: 0.372, y: 0.354 },
+  el_hair_lock_r_p1: { x: 0.394, y: 0.338 },
+  el_hair_lock_r_p2: { x: 0.428, y: 0.340 },
+  el_hair_lock_r_p3: { x: 0.464, y: 0.340 },
+  el_hair_lock_r_p4: { x: 0.484, y: 0.320 },
+  el_hair_lock_r_p5: { x: 0.502, y: 0.336 },
+  el_hair_lock_r_p6: { x: 0.498, y: 0.360 },
+  el_hair_lock_r_p7: { x: 0.484, y: 0.374 },
+  el_hair_lock_r_p8: { x: 0.464, y: 0.373 },
+  el_hair_lock_r_p9: { x: 0.453, y: 0.364 },
+  el_hair_lock_r_p10: { x: 0.459, y: 0.354 },
+  el_hair_lock_r_p11: { x: 0.432, y: 0.356 },
+  el_hair_lock_r_p12: { x: 0.402, y: 0.362 },
+  el_hair_lock_r_p13: { x: 0.382, y: 0.373 },
+};
+
+/**
+ * Ensures static foreground/background elements (driver.type === 'none', such as hair locks)
+ * share the user's edited contour across ALL keyforms and poses, and re-triangulates cleanly.
+ */
+function syncStaticElementsAcrossProject(proj: CharacterProject): {
+  project: CharacterProject;
+  changed: boolean;
+} {
+  let changed = false;
+  const nextPoses = proj.poses.map((pose) => {
+    const elements = pose.rig.elements ?? [];
+    let poseChanged = false;
+    const nextElements = elements.map((el) => {
+      if (el.driver.type !== 'none' || el.keyforms.length < 2) return el;
+
+      // Check if any keyforms diverge
+      const firstPos = el.keyforms[0].positions;
+      const hasDivergence = el.keyforms.some((kf) =>
+        el.points.some((pt) => {
+          const a = firstPos[pt.id];
+          const b = kf.positions[pt.id];
+          if (!a || !b) return false;
+          return Math.hypot(a.x - b.x, a.y - b.y) > 0.0002;
+        })
+      );
+      if (!hasDivergence) return el;
+
+      // Pick the keyform the user most recently edited (greatest deviation from legacy default, or target keyform)
+      let chosenKf = el.keyforms[el.keyforms.length - 1];
+      if (el.id === 'el_hair_lock_r') {
+        let bestDist = -1;
+        for (const kf of el.keyforms) {
+          let dist = 0;
+          for (const pt of el.points) {
+            const p = kf.positions[pt.id];
+            const ref = LEGACY_HAIR_LOCK_R_CONTOUR[pt.id];
+            if (p && ref) dist += Math.hypot(p.x - ref.x, p.y - ref.y);
+          }
+          if (dist > bestDist) {
+            bestDist = dist;
+            chosenKf = kf;
+          }
+        }
+      }
+
+      poseChanged = true;
+      changed = true;
+      const syncedPositions = structuredClone(chosenKf.positions);
+      const nextKeyforms = el.keyforms.map((kf) => ({
+        ...kf,
+        positions: structuredClone(syncedPositions),
+      }));
+      const nextTriangles =
+        el.textureSource === 'vectorLash'
+          ? []
+          : triangulateElementContour(
+              el.points.map((p) => p.id),
+              syncedPositions
+            );
+      return {
+        ...el,
+        keyforms: nextKeyforms,
+        triangles: nextTriangles,
+      };
+    });
+
+    return poseChanged ? { ...pose, rig: { ...pose.rig, elements: nextElements } } : pose;
+  });
+
+  if (!changed) return { project: proj, changed: false };
+  return {
+    project: { ...proj, updatedAt: new Date().toISOString(), poses: nextPoses },
+    changed: true,
+  };
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('reference');
+  const [characters, setCharacters] = useState<CharacterProject[]>(() => [
+    createDefaultProject(),
+    createDefaultLucasProject(),
+  ]);
+  const [activeCharacterId, setActiveCharacterId] = useState<string>('ava-character-01');
+  const [hydrated, setHydrated] = useState(false);
+
+  const project = useMemo(
+    () => characters.find((c) => c.id === activeCharacterId) ?? characters[0],
+    [characters, activeCharacterId]
+  );
+
+  // Drop-in active-character updater so all existing handlers operate cleanly on the active character
+  const setProject = useCallback(
+    (updater: CharacterProject | ((prev: CharacterProject) => CharacterProject)) => {
+      setCharacters((prevChars) =>
+        prevChars.map((ch) => {
+          if (ch.id !== activeCharacterId) return ch;
+          return typeof updater === 'function' ? updater(ch) : updater;
+        })
+      );
+    },
+    [activeCharacterId]
+  );
+
+  const [past, setPast] = useState<BasePose[]>([]);
+  const [future, setFuture] = useState<BasePose[]>([]);
+
+  const [assets, setAssets] = useState<LoadedPoseAssets | null>(null);
+  const [assetError, setAssetError] = useState<string | null>(null);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const skipNextCloudSaveRef = useRef<boolean>(false);
+  const [firestoreConfigVersion, setFirestoreConfigVersion] = useState<number>(0);
+
+  const [firestoreSync, setFirestoreSync] = useState<FirestoreSyncState>(() => {
+    const { config, source } = getActiveFirebaseConfig();
+    return {
+      status: config ? 'connecting' : 'unconfigured',
+      source,
+      projectId: config?.projectId ?? '',
+      collectionName: config?.collectionName ?? 'ava_studio_projects',
+      lastSyncedAt: null,
+      errorMessage: null,
+    };
+  });
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  const activePose = useMemo(
+    () => project.poses.find((p) => p.id === project.activePoseId) ?? project.poses[0],
+    [project.poses, project.activePoseId]
+  );
+
+  // Hydrate multi-character workspace from local IndexedDB first, then sync active character with Firestore if configured
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      const savedWs = await loadWorkspaceFromLocalDb();
+      let nextChars: CharacterProject[] = [
+        createDefaultProject(),
+        createDefaultLucasProject(),
+      ];
+      let nextActiveCharId = 'ava-character-01';
+
+      if (!cancelled && savedWs && savedWs.characters.length > 0) {
+        let needsSave = false;
+        nextChars = savedWs.characters.map((ch) => {
+          if (ch.id === 'ava-character-01') {
+            if (
+              ch.schemaVersion === SCHEMA_VERSION ||
+              ch.schemaVersion === '2.5.0' ||
+              ch.schemaVersion === '2.4.0' ||
+              ch.schemaVersion === '2.3.0'
+            ) {
+              const upgraded = ensureMultiPoseProject(ch);
+              const renamed = upgraded.name === 'Ava' ? { ...upgraded, name: 'Sofie' } : upgraded;
+              const { project: synced, changed } = syncStaticElementsAcrossProject(renamed);
+              if (changed || ch.schemaVersion !== SCHEMA_VERSION || ch.name === 'Ava') {
+                needsSave = true;
+              }
+              return synced;
+            }
+            needsSave = true;
+            return createDefaultProject();
+          }
+          return ch;
+        });
+
+        // Ensure Lucas is available alongside Sofie
+        if (!nextChars.some((c) => c.id === 'lucas-character-01')) {
+          nextChars.push(createDefaultLucasProject());
+          needsSave = true;
+        }
+
+        nextActiveCharId = nextChars.some((c) => c.id === savedWs.activeCharacterId)
+          ? savedWs.activeCharacterId
+          : nextChars[0].id;
+
+        skipNextCloudSaveRef.current = true;
+        setCharacters(nextChars);
+        setActiveCharacterId(nextActiveCharId);
+        if (needsSave) {
+          void saveWorkspaceToLocalDb({
+            activeCharacterId: nextActiveCharId,
+            characters: nextChars,
+          });
+        }
+      }
+
+      const activeLocal =
+        nextChars.find((c) => c.id === nextActiveCharId) ?? nextChars[0];
+
+      const { config, source } = getActiveFirebaseConfig();
+      if (!cancelled && config) {
+        setFirestoreSync({
+          status: 'connecting',
+          source,
+          projectId: config.projectId,
+          collectionName: config.collectionName || 'ava_studio_projects',
+          lastSyncedAt: null,
+          errorMessage: null,
+        });
+        try {
+          const cloudProj = await loadProjectFromFirestore(activeLocal.id, config);
+          if (cancelled) return;
+
+          if (
+            cloudProj &&
+            Array.isArray(cloudProj.poses) &&
+            cloudProj.poses.length > 0 &&
+            (cloudProj.schemaVersion === SCHEMA_VERSION ||
+              cloudProj.schemaVersion === '2.5.0' ||
+              cloudProj.schemaVersion === '2.4.0' ||
+              cloudProj.schemaVersion === '2.3.0')
+          ) {
+            const migratedCloud =
+              cloudProj.id === 'ava-character-01'
+                ? syncStaticElementsAcrossProject(ensureMultiPoseProject(cloudProj)).project
+                : cloudProj;
+            const cloudIsNewer =
+              (migratedCloud.updatedAt || '') > (activeLocal.updatedAt || '');
+
+            if (cloudIsNewer) {
+              skipNextCloudSaveRef.current = true;
+              const updatedChars = nextChars.map((c) =>
+                c.id === migratedCloud.id ? migratedCloud : c
+              );
+              setCharacters(updatedChars);
+              void saveWorkspaceToLocalDb({
+                activeCharacterId: nextActiveCharId,
+                characters: updatedChars,
+              });
+              setFirestoreSync({
+                status: 'synced',
+                source,
+                projectId: config.projectId,
+                collectionName: config.collectionName || 'ava_studio_projects',
+                lastSyncedAt: migratedCloud.updatedAt,
+                errorMessage: null,
+              });
+            } else {
+              const savedAt = await saveProjectToFirestore(activeLocal, config);
+              if (!cancelled) {
+                setFirestoreSync({
+                  status: 'synced',
+                  source,
+                  projectId: config.projectId,
+                  collectionName: config.collectionName || 'ava_studio_projects',
+                  lastSyncedAt: savedAt,
+                  errorMessage: null,
+                });
+              }
+            }
+          } else {
+            const savedAt = await saveProjectToFirestore(activeLocal, config);
+            if (!cancelled) {
+              setFirestoreSync({
+                status: 'synced',
+                source,
+                projectId: config.projectId,
+                collectionName: config.collectionName || 'ava_studio_projects',
+                lastSyncedAt: savedAt,
+                errorMessage: null,
+              });
+            }
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setFirestoreSync({
+              status: 'error',
+              source,
+              projectId: config.projectId,
+              collectionName: config.collectionName || 'ava_studio_projects',
+              lastSyncedAt: null,
+              errorMessage: formatFirestoreError(err),
+            });
+          }
+        }
+      }
+    })().finally(() => {
+      if (!cancelled) setHydrated(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Debounced local IndexedDB persistence for the full multi-character workspace
+  useEffect(() => {
+    if (!hydrated) return;
+    const handle = window.setTimeout(() => {
+      void saveWorkspaceToLocalDb({ activeCharacterId, characters });
+    }, 350);
+    return () => window.clearTimeout(handle);
+  }, [characters, activeCharacterId, hydrated]);
+
+  // Debounced automatic Firestore cloud persistence whenever project updates
+  useEffect(() => {
+    if (!hydrated) return;
+    const { config, source } = getActiveFirebaseConfig();
+    if (!config) return;
+
+    if (skipNextCloudSaveRef.current) {
+      skipNextCloudSaveRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    setFirestoreSync((prev) => ({
+      ...prev,
+      status: 'saving',
+      source,
+      projectId: config.projectId,
+      collectionName: config.collectionName || 'ava_studio_projects',
+      errorMessage: null,
+    }));
+
+    const handle = window.setTimeout(() => {
+      void saveProjectToFirestore(project, config)
+        .then((savedAt) => {
+          if (!cancelled) {
+            setFirestoreSync({
+              status: 'synced',
+              source,
+              projectId: config.projectId,
+              collectionName: config.collectionName || 'ava_studio_projects',
+              lastSyncedAt: savedAt,
+              errorMessage: null,
+            });
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setFirestoreSync((prev) => ({
+              ...prev,
+              status: 'error',
+              source,
+              projectId: config.projectId,
+              collectionName: config.collectionName || 'ava_studio_projects',
+              errorMessage: formatFirestoreError(err),
+            }));
+          }
+        });
+    }, 1200);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(handle);
+    };
+  }, [project, hydrated, firestoreConfigVersion]);
+
+  // Reload high-res Pose A reference & sliced 3x3 targets whenever image URLs, baseExpressionId, or registration change
+  const assetKey = useMemo(
+    () =>
+      JSON.stringify({
+        ref: activePose.referenceImageUrl,
+        sheet: activePose.targetSheetUrl,
+        baseExp: activePose.baseExpressionId,
+        reg: activePose.sheetRegistration,
+        customs: activePose.targetExpressions.map((e) => e.customImageUrl ?? ''),
+      }),
+    [
+      activePose.referenceImageUrl,
+      activePose.targetSheetUrl,
+      activePose.baseExpressionId,
+      activePose.sheetRegistration,
+      activePose.targetExpressions,
+    ]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setAssetError(null);
+    loadPoseAssets(activePose)
+      .then((loaded) => {
+        if (!cancelled) setAssets(loaded);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setAssetError(err instanceof Error ? err.message : 'Kunne ikke laste karakterbilder.');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [assetKey]);
+
+  // Refresh extracted iris stamps cleanly if user moves/scales eye region
+  const irisKey = `${activePose.rig.rightEye.irisCenter.x.toFixed(4)},${activePose.rig.rightEye.irisCenter.y.toFixed(4)},${activePose.rig.rightEye.irisRadius.toFixed(4)}|${activePose.rig.leftEye.irisCenter.x.toFixed(4)},${activePose.rig.leftEye.irisCenter.y.toFixed(4)},${activePose.rig.leftEye.irisRadius.toFixed(4)}`;
+  useEffect(() => {
+    setAssets((prev) => (prev ? refreshIrisStamps(prev, activePose) : prev));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [irisKey]);
+
+  const handleUpdatePose = useCallback(
+    (updater: (prev: BasePose) => BasePose, recordHistory = false) => {
+      setProject((prevProj) => {
+        const currentPose =
+          prevProj.poses.find((p) => p.id === prevProj.activePoseId) ?? prevProj.poses[0];
+        if (recordHistory) {
+          setPast((h) => [...h.slice(-(MAX_HISTORY - 1)), structuredClone(currentPose)]);
+          setFuture([]);
+        }
+        const nextPose = updater(currentPose);
+        return {
+          ...prevProj,
+          updatedAt: new Date().toISOString(),
+          poses: prevProj.poses.map((p) => (p.id === currentPose.id ? nextPose : p)),
+        };
+      });
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setPast((prevPast) => {
+      if (prevPast.length === 0) return prevPast;
+      const previousPose = prevPast[prevPast.length - 1];
+      setFuture((f) => [structuredClone(activePose), ...f.slice(0, MAX_HISTORY - 1)]);
+      setProject((proj) => ({
+        ...proj,
+        updatedAt: new Date().toISOString(),
+        poses: proj.poses.map((p) => (p.id === activePose.id ? previousPose : p)),
+      }));
+      return prevPast.slice(0, -1);
+    });
+  }, [activePose]);
+
+  const handleRedo = useCallback(() => {
+    setFuture((prevFuture) => {
+      if (prevFuture.length === 0) return prevFuture;
+      const nextPose = prevFuture[0];
+      setPast((h) => [...h.slice(-(MAX_HISTORY - 1)), structuredClone(activePose)]);
+      setProject((proj) => ({
+        ...proj,
+        updatedAt: new Date().toISOString(),
+        poses: proj.poses.map((p) => (p.id === activePose.id ? nextPose : p)),
+      }));
+      return prevFuture.slice(1);
+    });
+  }, [activePose]);
+
+  // Global keyboard shortcuts for Undo / Redo
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleUndo, handleRedo]);
+
+  const handleExportPackage = useCallback(() => {
+    const payload = JSON.stringify(project, null, 2);
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = (project.name || 'ava').toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
+    a.href = url;
+    a.download = `${safeName}-ava-studio-v${project.schemaVersion}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    notify(`Eksporterte validert karakterpakke (${a.download}).`);
+  }, [project, notify]);
+
+  const handleSaveVersion = useCallback(
+    (name: string, note: string) => {
+      const snapshot: SavedVersion = {
+        id: `ver_${Date.now()}`,
+        name,
+        note,
+        createdAt: new Date().toISOString(),
+        poseSnapshot: structuredClone(activePose),
+      };
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: snapshot.createdAt,
+        versions: [snapshot, ...prev.versions],
+      }));
+      notify(`Lagret versjon «${name}».`);
+    },
+    [activePose, notify]
+  );
+
+  const handleRestoreVersion = useCallback(
+    (version: SavedVersion) => {
+      handleUpdatePose(() => structuredClone(version.poseSnapshot), true);
+      notify(`Gjenopprettet versjon «${version.name}».`);
+    },
+    [handleUpdatePose, notify]
+  );
+
+  const handleDeleteVersion = useCallback(
+    (versionId: string) => {
+      setProject((prev) => ({
+        ...prev,
+        versions: prev.versions.filter((v) => v.id !== versionId),
+      }));
+      notify('Versjon fjernet fra lokal historikk.');
+    },
+    [notify]
+  );
+
+  const handleImportPackage = useCallback((pkg: CharacterProject) => {
+    setPast([]);
+    setFuture([]);
+    setProject(pkg);
+  }, []);
+
+  const handleResetAll = useCallback(async () => {
+    await clearProjectLocalDb();
+    setPast([]);
+    setFuture([]);
+    const sofie = createDefaultProject();
+    const lucas = createDefaultLucasProject();
+    setCharacters([sofie, lucas]);
+    setActiveCharacterId(sofie.id);
+    notify('Arbeidsområdet er tilbakestilt til standard Sofie og Lucas.');
+  }, [notify]);
+
+  const handleSelectCharacter = useCallback((characterId: string) => {
+    setPast([]);
+    setFuture([]);
+    setActiveCharacterId(characterId);
+  }, []);
+
+  const handleCreateCharacter = useCallback(() => {
+    const nextNum = characters.length + 1;
+    const created = createNewCharacterProject(`Karakter ${nextNum}`);
+    setCharacters((prev) => [...prev, created]);
+    setActiveCharacterId(created.id);
+    setPast([]);
+    setFuture([]);
+    setActiveTab('reference');
+    notify(`Opprettet ny karakter «${created.name}». Last opp referansebilde under Poser.`);
+  }, [characters.length, notify]);
+
+  const handleSelectPose = useCallback((poseId: string) => {
+    setPast([]);
+    setFuture([]);
+    setProject((prev) =>
+      prev.poses.some((p) => p.id === poseId)
+        ? { ...prev, activePoseId: poseId }
+        : prev
+    );
+  }, []);
+
+  const handleCreatePose = useCallback(() => {
+    setProject((prev) => {
+      const created = createNewPoseFromTemplate(prev.poses);
+      return {
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        activePoseId: created.id,
+        poses: [...prev.poses, created],
+      };
+    });
+    setPast([]);
+    setFuture([]);
+    notify('Opprettet ny grunnposisjon i posebiblioteket.');
+  }, [notify]);
+
+  const handleDuplicatePose = useCallback(
+    (poseId: string) => {
+      setProject((prev) => {
+        const src = prev.poses.find((p) => p.id === poseId);
+        if (!src) return prev;
+        const created = createNewPoseFromTemplate(prev.poses, src);
+        created.label = `${src.label} (kopi)`;
+        return {
+          ...prev,
+          updatedAt: new Date().toISOString(),
+          activePoseId: created.id,
+          poses: [...prev.poses, created],
+        };
+      });
+      setPast([]);
+      setFuture([]);
+      notify('Dupliserte grunnposisjon.');
+    },
+    [notify]
+  );
+
+  const handleDeletePose = useCallback(
+    (poseId: string) => {
+      setProject((prev) => {
+        if (prev.poses.length <= 1) return prev;
+        const remaining = prev.poses.filter((p) => p.id !== poseId);
+        const nextDefault =
+          prev.defaultPoseId === poseId ? remaining[0].id : prev.defaultPoseId ?? remaining[0].id;
+        const nextActive =
+          prev.activePoseId === poseId ? nextDefault : prev.activePoseId;
+        const nextTransitions = (prev.transitions ?? []).filter(
+          (t) => t.fromPoseId !== poseId && t.toPoseId !== poseId
+        );
+        return {
+          ...prev,
+          updatedAt: new Date().toISOString(),
+          defaultPoseId: nextDefault,
+          activePoseId: nextActive,
+          poses: remaining,
+          transitions: nextTransitions,
+        };
+      });
+      setPast([]);
+      setFuture([]);
+      notify('Fjernet grunnposisjon fra biblioteket.');
+    },
+    [notify]
+  );
+
+  const handleSetDefaultPose = useCallback(
+    (poseId: string) => {
+      setProject((prev) => {
+        const target = prev.poses.find((p) => p.id === poseId);
+        if (!target) return prev;
+        return {
+          ...prev,
+          updatedAt: new Date().toISOString(),
+          defaultPoseId: poseId,
+        };
+      });
+      notify('Oppdaterte standard grunnposisjon for karakteren.');
+    },
+    [notify]
+  );
+
+  const handleUpdateTransitions = useCallback(
+    (updater: (prev: PoseTransition[]) => PoseTransition[]) => {
+      setProject((prev) => ({
+        ...prev,
+        updatedAt: new Date().toISOString(),
+        transitions: updater(prev.transitions ?? []),
+      }));
+    },
+    []
+  );
+
+  const handleSaveFirestoreConfig = useCallback(
+    async (config: FirebaseStoredConfig) => {
+      try {
+        saveLocalFirebaseConfig(config);
+        setFirestoreSync({
+          status: 'connecting',
+          source: 'local',
+          projectId: config.projectId,
+          collectionName: config.collectionName || 'ava_studio_projects',
+          lastSyncedAt: null,
+          errorMessage: null,
+        });
+        const savedAt = await saveProjectToFirestore(project, config);
+        setFirestoreConfigVersion((v) => v + 1);
+        setFirestoreSync({
+          status: 'synced',
+          source: 'local',
+          projectId: config.projectId,
+          collectionName: config.collectionName || 'ava_studio_projects',
+          lastSyncedAt: savedAt,
+          errorMessage: null,
+        });
+        notify(`Koblet til Firestore (${config.projectId}) og lagret alle konfigurasjoner.`);
+      } catch (err) {
+        const message = formatFirestoreError(err);
+        setFirestoreSync({
+          status: 'error',
+          source: 'local',
+          projectId: config.projectId,
+          collectionName: config.collectionName || 'ava_studio_projects',
+          lastSyncedAt: null,
+          errorMessage: message,
+        });
+        notify(`Firestore-feil: ${message}`);
+      }
+    },
+    [notify, project]
+  );
+
+  const handleDisconnectFirestore = useCallback(() => {
+    clearLocalFirebaseConfig();
+    const { config, source } = getActiveFirebaseConfig();
+    setFirestoreConfigVersion((v) => v + 1);
+    setFirestoreSync({
+      status: config ? 'synced' : 'unconfigured',
+      source,
+      projectId: config?.projectId ?? '',
+      collectionName: config?.collectionName ?? 'ava_studio_projects',
+      lastSyncedAt: null,
+      errorMessage: null,
+    });
+    notify(
+      config
+        ? `Lokal overstyring fjernet – bruker .env (${config.projectId}).`
+        : 'Koblet fra Firestore. Endringer lagres fortsatt lokalt i IndexedDB.'
+    );
+  }, [notify]);
+
+  const handleSyncToFirestoreNow = useCallback(async () => {
+    const { config, source } = getActiveFirebaseConfig();
+    if (!config) {
+      notify('Legg inn Firebase-konfigurasjon før du lagrer til Firestore.');
+      return;
+    }
+    setFirestoreSync((prev) => ({ ...prev, status: 'saving', errorMessage: null }));
+    try {
+      const savedAt = await saveProjectToFirestore(project, config);
+      setFirestoreSync({
+        status: 'synced',
+        source,
+        projectId: config.projectId,
+        collectionName: config.collectionName || 'ava_studio_projects',
+        lastSyncedAt: savedAt,
+        errorMessage: null,
+      });
+      notify('Alle grunnposisjoner, elementer, mimikk og sekvenser er lagret i Firestore.');
+    } catch (err) {
+      const message = formatFirestoreError(err);
+      setFirestoreSync((prev) => ({
+        ...prev,
+        status: 'error',
+        errorMessage: message,
+      }));
+      notify(`Kunne ikke lagre til Firestore: ${message}`);
+    }
+  }, [notify, project]);
+
+  const handlePullFromFirestoreNow = useCallback(async () => {
+    const { config, source } = getActiveFirebaseConfig();
+    if (!config) {
+      notify('Firestore er ikke konfigurert ennå.');
+      return;
+    }
+    setFirestoreSync((prev) => ({ ...prev, status: 'connecting', errorMessage: null }));
+    try {
+      const cloudProj = await loadProjectFromFirestore(project.id, config);
+      if (!cloudProj) {
+        setFirestoreSync((prev) => ({ ...prev, status: 'synced' }));
+        notify('Fant ingen lagret skyversjon i Firestore ennå.');
+        return;
+      }
+      const { project: synced } = syncStaticElementsAcrossProject(cloudProj);
+      skipNextCloudSaveRef.current = true;
+      setPast([]);
+      setFuture([]);
+      setProject(synced);
+      setFirestoreSync({
+        status: 'synced',
+        source,
+        projectId: config.projectId,
+        collectionName: config.collectionName || 'ava_studio_projects',
+        lastSyncedAt: synced.updatedAt,
+        errorMessage: null,
+      });
+      notify('Hentet siste lagrede konfigurasjon fra Firestore.');
+    } catch (err) {
+      const message = formatFirestoreError(err);
+      setFirestoreSync((prev) => ({
+        ...prev,
+        status: 'error',
+        errorMessage: message,
+      }));
+      notify(`Kunne ikke hente fra Firestore: ${message}`);
+    }
+  }, [notify, project.id]);
+
+  return (
+    <div className="h-screen w-screen flex flex-col bg-[#0B0D11] text-[#F1F4F8] overflow-hidden">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        characters={characters}
+        activeCharacterId={project.id}
+        onSelectCharacter={handleSelectCharacter}
+        onCreateCharacter={handleCreateCharacter}
+        poses={project.poses}
+        activePoseId={activePose.id}
+        onSelectPose={handleSelectPose}
+        onExportPackage={handleExportPackage}
+        firestoreSync={firestoreSync}
+      />
+
+      {assetError && (
+        <div
+          role="alert"
+          className="shrink-0 bg-[#EF4444]/15 border-b border-[#EF4444]/40 px-6 py-2 text-[12.5px] text-[#F1F4F8]"
+        >
+          {assetError}
+        </div>
+      )}
+
+      <main className="flex-1 min-h-0 overflow-hidden">
+        {activeTab === 'reference' && (
+          <ReferenceWorkspace
+            characterName={project.name}
+            onChangeCharacterName={(name) =>
+              setProject((prev) => ({ ...prev, name, updatedAt: new Date().toISOString() }))
+            }
+            poses={project.poses}
+            defaultPoseId={project.defaultPoseId ?? project.poses[0]?.id ?? activePose.id}
+            pose={activePose}
+            assets={assets}
+            onSelectPose={handleSelectPose}
+            onCreatePose={handleCreatePose}
+            onDuplicatePose={handleDuplicatePose}
+            onDeletePose={handleDeletePose}
+            onSetDefaultPose={handleSetDefaultPose}
+            onUpdatePose={handleUpdatePose}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'editor' && (
+          <ArtMeshEditor
+            pose={activePose}
+            assets={assets}
+            canUndo={past.length > 0}
+            canRedo={future.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+            onUpdatePose={handleUpdatePose}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'micromimicry' && (
+          <MicromimicryWorkspace
+            pose={activePose}
+            assets={assets}
+            onUpdatePose={handleUpdatePose}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'transitions' && (
+          <PoseTransitionsWorkspace
+            poses={project.poses}
+            transitions={project.transitions ?? []}
+            onUpdateTransitions={handleUpdateTransitions}
+            onSelectPose={(poseId) => {
+              handleSelectPose(poseId);
+              setActiveTab('reference');
+            }}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'versions' && (
+          <VersionsWorkspace
+            project={project}
+            firestoreSync={firestoreSync}
+            onSaveFirestoreConfig={handleSaveFirestoreConfig}
+            onDisconnectFirestore={handleDisconnectFirestore}
+            onSyncToFirestoreNow={handleSyncToFirestoreNow}
+            onPullFromFirestoreNow={handlePullFromFirestoreNow}
+            onSaveVersion={handleSaveVersion}
+            onRestoreVersion={handleRestoreVersion}
+            onDeleteVersion={handleDeleteVersion}
+            onExportPackage={handleExportPackage}
+            onImportPackage={handleImportPackage}
+            onResetAll={handleResetAll}
+            onNotify={notify}
+          />
+        )}
+      </main>
+
+      {/* Non-intrusive completion toast */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 right-5 z-50 bg-[#191D26] border border-[#E59A3C]/45 text-[#F1F4F8] px-4 py-2.5 rounded-md text-[12.5px] shadow-lg"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}
