@@ -1,6 +1,10 @@
-import { BasePose, EyeRig, SheetRegistration } from '../types/studio';
+import { BasePose, EyeRig, SheetRegistration, Vec2 } from '../types/studio';
+import { sampleCatmullRom } from './mathMesh';
+import { pointInPolygon } from './elementMesh';
 
 export interface LoadedPoseAssets {
+  /** URL of the loaded reference image to prevent stale cross-pose asset rendering */
+  sourceUrl?: string;
   width: number;
   height: number;
   referenceCanvas: HTMLCanvasElement;
@@ -16,6 +20,16 @@ export interface LoadedPoseAssets {
   /** Sampled natural eyelid skin tone & sclera tint from the active reference image */
   skinSample: string;
   creaseSample: string;
+  /** Per-eye eyelid crease skin samples so shadowed/angled poses match local lighting */
+  eyeSkinSamples?: {
+    right: string;
+    left: string;
+  };
+  /** Per-eye outer sclera samples so shadowed poses keep realistic sclera brightness */
+  eyeScleraSamples?: {
+    right: string;
+    left: string;
+  };
 }
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -35,10 +49,38 @@ function createCanvas(w: number, h: number): HTMLCanvasElement {
   return c;
 }
 
+/**
+ * Builds the closed normalized polygon of the eye aperture from upper and lower eyelid splines.
+ */
+function buildEyeAperturePolygon(eye: EyeRig, lashInsetY = 0): Vec2[] {
+  const startMap = new Map(eye.blink.points.map((p) => [p.id, p.start]));
+  const upperRaw = eye.blink.upperLidIds
+    .map((id, idx, arr) => {
+      const p = startMap.get(id);
+      if (!p) return null;
+      const isInner = idx > 0 && idx < arr.length - 1;
+      return { x: p.x, y: p.y + (isInner && lashInsetY !== 0 ? lashInsetY : 0) };
+    })
+    .filter((p): p is Vec2 => Boolean(p));
+  const lowerMid = eye.blink.lowerLidIds
+    .map((id) => startMap.get(id))
+    .filter((p): p is Vec2 => Boolean(p));
+
+  if (upperRaw.length < 2 || lowerMid.length < 1) return [];
+  const lowerRaw = [upperRaw[0], ...lowerMid, upperRaw[upperRaw.length - 1]];
+  const upperSpline = upperRaw.length >= 3 ? sampleCatmullRom(upperRaw, 10) : upperRaw;
+  const lowerSpline = lowerRaw.length >= 3 ? sampleCatmullRom(lowerRaw, 10) : lowerRaw;
+  return [...upperSpline, ...lowerSpline.slice().reverse()];
+}
+
 function extractIrisStamp(
   refCanvas: HTMLCanvasElement,
   eye: EyeRig
 ): HTMLCanvasElement {
+  if (eye.closedAtRest) {
+    return createCanvas(64, 64);
+  }
+
   const size = Math.max(64, Math.round(eye.irisRadius * refCanvas.width * 2.5));
   const stamp = createCanvas(size, size);
   const ctx = stamp.getContext('2d')!;
@@ -47,10 +89,10 @@ function extractIrisStamp(
   const srcCx = eye.irisCenter.x * refCanvas.width;
   const srcCy = eye.irisCenter.y * refCanvas.height;
 
-  // Draw crisp circular clip of the actual original green iris & catchlights
+  // Draw crisp circular clip tightly hugging iris border (1.01x radius avoids white sclera rim)
   ctx.save();
   ctx.beginPath();
-  ctx.arc(half, half, srcR * 1.06, 0, Math.PI * 2);
+  ctx.arc(half, half, srcR * 1.01, 0, Math.PI * 2);
   ctx.closePath();
   ctx.clip();
   ctx.drawImage(
@@ -66,10 +108,72 @@ function extractIrisStamp(
   );
   ctx.restore();
 
-  // Softly feather only the outermost 8% ring so iris blends seamlessly onto sclera
+  // Reconstruct any part of the iris occluded by the resting eyelid/lashes (e.g. Pose B, C, F)
+  // by mirroring vertically from the clean exposed iris pixels inside the eye aperture.
+  const aperturePoly = buildEyeAperturePolygon(eye, 1.5 / refCanvas.height);
+
+  if (aperturePoly.length >= 6) {
+    const imgData = ctx.getImageData(0, 0, size, size);
+    const data = imgData.data;
+    const orig = new Uint8ClampedArray(data);
+    const w = refCanvas.width;
+    const h = refCanvas.height;
+    const insideFlags = new Uint8Array(size * size);
+
+    for (let py = 0; py < size; py++) {
+      const ny = (srcCy - half + py) / h;
+      for (let px = 0; px < size; px++) {
+        const nx = (srcCx - half + px) / w;
+        if (pointInPolygon({ x: nx, y: ny }, aperturePoly)) {
+          insideFlags[py * size + px] = 1;
+        }
+      }
+    }
+
+    const maxR = srcR * 1.015;
+    let modified = false;
+    for (let py = 0; py < size; py++) {
+      for (let px = 0; px < size; px++) {
+        const idx = py * size + px;
+        if (insideFlags[idx]) continue;
+        const dist = Math.hypot(px - half, py - half);
+        if (dist > maxR) continue;
+
+        // Mirror vertically across iris center to fetch clean unoccluded iris color
+        const candY = Math.min(size - 1, Math.max(0, Math.round(2 * half - py)));
+        const step = py < half ? -1 : 1;
+        let foundY = -1;
+        for (let k = 0; k < size; k++) {
+          const ty = candY + step * k;
+          if (ty < 0 || ty >= size) break;
+          if (insideFlags[ty * size + px] && Math.hypot(px - half, ty - half) <= maxR) {
+            foundY = ty;
+            break;
+          }
+        }
+
+        if (foundY >= 0) {
+          const sOff = (foundY * size + px) * 4;
+          const dOff = idx * 4;
+          const shade = py < half ? 0.88 : 1.0;
+          data[dOff] = Math.round(orig[sOff] * shade);
+          data[dOff + 1] = Math.round(orig[sOff + 1] * shade);
+          data[dOff + 2] = Math.round(orig[sOff + 2] * shade);
+          data[dOff + 3] = 255;
+          modified = true;
+        }
+      }
+    }
+
+    if (modified) {
+      ctx.putImageData(imgData, 0, 0);
+    }
+  }
+
+  // Softly feather only the outermost ring so iris blends seamlessly onto sclera
   ctx.save();
   ctx.globalCompositeOperation = 'destination-in';
-  const grad = ctx.createRadialGradient(half, half, srcR * 0.90, half, half, srcR * 1.05);
+  const grad = ctx.createRadialGradient(half, half, srcR * 0.90, half, half, srcR * 1.01);
   grad.addColorStop(0, 'rgba(0,0,0,1)');
   grad.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = grad;
@@ -77,6 +181,87 @@ function extractIrisStamp(
   ctx.restore();
 
   return stamp;
+}
+
+/**
+ * Samples the real exposed outer sclera pixels inside the eye aperture so shaded poses
+ * keep natural sclera brightness instead of an overly bright fallback white.
+ */
+function sampleEyeSclera(canvas: HTMLCanvasElement, eye: EyeRig): string {
+  if (eye.closedAtRest) return '#EFE9E5';
+  const aperturePoly = buildEyeAperturePolygon(eye, 1.5 / canvas.height);
+  if (aperturePoly.length < 6) return '#EFE9E5';
+
+  let minX = 1;
+  let maxX = 0;
+  let minY = 1;
+  let maxY = 0;
+  for (const pt of aperturePoly) {
+    if (pt.x < minX) minX = pt.x;
+    if (pt.x > maxX) maxX = pt.x;
+    if (pt.y < minY) minY = pt.y;
+    if (pt.y > maxY) maxY = pt.y;
+  }
+
+  const x0 = Math.max(0, Math.floor(minX * canvas.width));
+  const x1 = Math.min(canvas.width - 1, Math.ceil(maxX * canvas.width));
+  const y0 = Math.max(0, Math.floor(minY * canvas.height));
+  const y1 = Math.min(canvas.height - 1, Math.ceil(maxY * canvas.height));
+  const bw = x1 - x0 + 1;
+  const bh = y1 - y0 + 1;
+  if (bw <= 0 || bh <= 0) return '#EFE9E5';
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '#EFE9E5';
+  const data = ctx.getImageData(x0, y0, bw, bh).data;
+
+  const irisCx = eye.irisCenter.x * canvas.width;
+  const irisCy = eye.irisCenter.y * canvas.height;
+  const exclR = eye.irisRadius * canvas.width * 1.15;
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let count = 0;
+
+  for (let py = 0; py < bh; py += 2) {
+    const gy = y0 + py;
+    const ny = gy / canvas.height;
+    for (let px = 0; px < bw; px += 2) {
+      const gx = x0 + px;
+      if (Math.hypot(gx - irisCx, gy - irisCy) <= exclR) continue;
+      if (!pointInPolygon({ x: gx / canvas.width, y: ny }, aperturePoly)) continue;
+      const off = (py * bw + px) * 4;
+      const r = data[off];
+      const g = data[off + 1];
+      const b = data[off + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum > 165 && r > 170 && g > 160 && b > 155 && Math.abs(r - b) < 38) {
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        count++;
+      }
+    }
+  }
+
+  if (count < 4) return '#EFE9E5';
+  return `rgb(${Math.round(sumR / count)}, ${Math.round(sumG / count)}, ${Math.round(sumB / count)})`;
+}
+
+function sampleEyeCreaseSkin(
+  canvas: HTMLCanvasElement,
+  eye: EyeRig,
+  fallbackX: number,
+  fallbackY: number
+): string {
+  const creaseIds = eye.blink?.creaseIds ?? [];
+  const midId = creaseIds[Math.floor(creaseIds.length / 2)];
+  const midPt = eye.blink?.points.find((p) => p.id === midId)?.start;
+  if (midPt) {
+    return sampleAverageColor(canvas, midPt.x, midPt.y, 4);
+  }
+  return sampleAverageColor(canvas, fallbackX, fallbackY, 4);
 }
 
 function sampleAverageColor(
@@ -259,11 +444,26 @@ export async function loadPoseAssets(pose: BasePose): Promise<LoadedPoseAssets> 
     left: extractIrisStamp(referenceCanvas, pose.rig.leftEye),
   };
 
-  // Sample forehead/eyelid skin color directly from reference image as fallback tint
-  const skinSample = sampleAverageColor(referenceCanvas, 0.523, 0.395, 5);
-  const creaseSample = sampleAverageColor(referenceCanvas, 0.440, 0.388, 3);
+  // Sample eyelid crease skin directly per eye (Sofie Pose A preserves historical studio coordinates)
+  const eyeSkinSamples = {
+    right: sampleEyeCreaseSkin(referenceCanvas, pose.rig.rightEye, 0.523, 0.395),
+    left: sampleEyeCreaseSkin(referenceCanvas, pose.rig.leftEye, 0.523, 0.395),
+  };
+  const isSofiePoseA = pose.id === 'pose_a_contact';
+  const skinSample = isSofiePoseA
+    ? sampleAverageColor(referenceCanvas, 0.523, 0.395, 5)
+    : eyeSkinSamples.right;
+  const creaseSample = isSofiePoseA
+    ? sampleAverageColor(referenceCanvas, 0.440, 0.388, 3)
+    : eyeSkinSamples.right;
+
+  const eyeScleraSamples = {
+    right: sampleEyeSclera(referenceCanvas, pose.rig.rightEye),
+    left: sampleEyeSclera(referenceCanvas, pose.rig.leftEye),
+  };
 
   return {
+    sourceUrl: pose.referenceImageUrl,
     width,
     height,
     referenceCanvas,
@@ -272,11 +472,13 @@ export async function loadPoseAssets(pose: BasePose): Promise<LoadedPoseAssets> 
     irisStamps,
     skinSample,
     creaseSample,
+    eyeSkinSamples,
+    eyeScleraSamples,
   };
 }
 
 /**
- * Re-extracts iris stamps if the user moves irisCenter / irisRadius without reloading the whole sheet.
+ * Re-extracts iris stamps and sclera samples if the user moves irisCenter / irisRadius without reloading the whole sheet.
  */
 export function refreshIrisStamps(
   assets: LoadedPoseAssets,
@@ -287,6 +489,10 @@ export function refreshIrisStamps(
     irisStamps: {
       right: extractIrisStamp(assets.referenceCanvas, pose.rig.rightEye),
       left: extractIrisStamp(assets.referenceCanvas, pose.rig.leftEye),
+    },
+    eyeScleraSamples: {
+      right: sampleEyeSclera(assets.referenceCanvas, pose.rig.rightEye),
+      left: sampleEyeSclera(assets.referenceCanvas, pose.rig.leftEye),
     },
   };
 }

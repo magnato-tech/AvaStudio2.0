@@ -29,7 +29,23 @@ export interface EyeLandmarkSpec {
   crease: [Vec2, Vec2, Vec2, Vec2, Vec2];
   irisCenter: Vec2;
   irisRadius: number;
+  maxGazeX?: number;
+  maxGazeY?: number;
   lashThickness?: number;
+  lashStyle?: 'feminine' | 'natural';
+  closedAtRest?: boolean;
+}
+
+export interface MouthPointsSpec {
+  m_tl: Vec2;
+  m_tc: Vec2;
+  m_tr: Vec2;
+  m_cl: Vec2;
+  m_cc: Vec2;
+  m_cr: Vec2;
+  m_bl: Vec2;
+  m_bc: Vec2;
+  m_br: Vec2;
 }
 
 function buildLidStripTriangles(creaseIds: string[], upperLidIds: string[]): TriangleDef[] {
@@ -56,11 +72,26 @@ function buildCalibratedEyeRig(spec: EyeLandmarkSpec): EyeRig {
   const [c0, c1, c2, c3, c4] = spec.crease;
 
   const makeKeyformSet = (mode: 'blink' | 'heavy'): EyeKeyformSet => {
-    const factor = mode === 'blink' ? 0.94 : 0.52;
-    const targetPos = (upper: Vec2, lower: Vec2): Vec2 => ({
-      x: Number((upper.x + (lower.x - upper.x) * (factor * 0.25)).toFixed(4)),
-      y: Number((upper.y + (lower.y - upper.y) * factor).toFixed(4)),
-    });
+    const isNaturalOpen = spec.lashStyle === 'natural' && !spec.closedAtRest;
+    const factor = mode === 'blink' ? (isNaturalOpen ? 1.05 : 0.94) : 0.52;
+    const factorX = isNaturalOpen ? (mode === 'blink' ? 0.90 : 0.25) : factor * 0.25;
+    const cornerDrop = spec.closedAtRest
+      ? 0.001
+      : isNaturalOpen && mode === 'blink'
+      ? 0.003
+      : 0.002;
+    const targetPos = (upper: Vec2, lower: Vec2): Vec2 => {
+      if (spec.closedAtRest) {
+        return {
+          x: upper.x,
+          y: Number((upper.y + (mode === 'blink' ? 0.003 : 0.0018)).toFixed(4)),
+        };
+      }
+      return {
+        x: Number((upper.x + (lower.x - upper.x) * factorX).toFixed(4)),
+        y: Number((upper.y + (lower.y - upper.y) * factor).toFixed(4)),
+      };
+    };
 
     const points: KeyformPoint[] = [
       { id: `${pfx}_c0`, label: 'Fold 1', role: 'crease', locked: false, start: c0, target: c0 },
@@ -75,7 +106,7 @@ function buildCalibratedEyeRig(spec: EyeLandmarkSpec): EyeRig {
         role: isViewerLeft ? 'cornerOuter' : 'cornerInner',
         locked: true,
         start: p0,
-        target: { x: p0.x, y: Number((p0.y + 0.002).toFixed(4)) },
+        target: { x: p0.x, y: Number((p0.y + cornerDrop).toFixed(4)) },
       },
       {
         id: `${pfx}_u1`,
@@ -107,7 +138,7 @@ function buildCalibratedEyeRig(spec: EyeLandmarkSpec): EyeRig {
         role: isViewerLeft ? 'cornerInner' : 'cornerOuter',
         locked: true,
         start: p4,
-        target: { x: p4.x, y: Number((p4.y + 0.002).toFixed(4)) },
+        target: { x: p4.x, y: Number((p4.y + cornerDrop).toFixed(4)) },
       },
 
       { id: `${pfx}_l1`, label: 'Nedre lokk 1', role: 'lowerLid', locked: false, start: l1, target: l1 },
@@ -134,19 +165,73 @@ function buildCalibratedEyeRig(spec: EyeLandmarkSpec): EyeRig {
     label: spec.label,
     irisCenter: spec.irisCenter,
     irisRadius: spec.irisRadius,
-    maxGazeX: 0.018,
-    maxGazeY: 0.012,
+    maxGazeX: spec.closedAtRest ? 0 : (spec.maxGazeX ?? 0.018),
+    maxGazeY: spec.closedAtRest ? 0 : (spec.maxGazeY ?? 0.012),
     lashThickness: spec.lashThickness ?? 0.0065,
+    lashStyle: spec.lashStyle,
+    closedAtRest: spec.closedAtRest,
     blink: makeKeyformSet('blink'),
     heavyLid: makeKeyformSet('heavy'),
   };
 }
 
-function buildCalibratedMouthRig(center: Vec2, radiusX: number, radiusY: number): MouthRig {
+function buildCalibratedMouthRig(
+  center: Vec2,
+  radiusX: number,
+  radiusY: number,
+  explicitPoints?: MouthPointsSpec
+): MouthRig {
   const { x: cx, y: cy } = center;
   const rx = radiusX;
   const ry = radiusY;
   const r = (n: number) => Number(n.toFixed(4));
+
+  const triangles: TriangleDef[] = [
+    { a: 'm_tl', b: 'm_tc', c: 'm_cc' },
+    { a: 'm_tl', b: 'm_cc', c: 'm_cl' },
+    { a: 'm_tc', b: 'm_tr', c: 'm_cr' },
+    { a: 'm_tc', b: 'm_cr', c: 'm_cc' },
+    { a: 'm_cl', b: 'm_cc', c: 'm_bc' },
+    { a: 'm_cl', b: 'm_bc', c: 'm_bl' },
+    { a: 'm_cc', b: 'm_cr', c: 'm_br' },
+    { a: 'm_cc', b: 'm_br', c: 'm_bc' },
+  ];
+
+  if (explicitPoints) {
+    const vx = explicitPoints.m_cr.x - explicitPoints.m_cl.x;
+    const vy = explicitPoints.m_cr.y - explicitPoints.m_cl.y;
+    const vLen = Math.hypot(vx, vy) || 1;
+    const tx = vx / vLen;
+    const ty = vy / vLen;
+    const nx = -ty;
+    const ny = tx;
+    const shift = (p: Vec2, along: number, down: number): Vec2 => ({
+      x: r(p.x + tx * along + nx * down),
+      y: r(p.y + ty * along + ny * down),
+    });
+
+    const points: KeyformPoint[] = [
+      { id: 'm_tl', label: 'Overleppe venstre', role: 'mouthUpper', locked: false, start: explicitPoints.m_tl, target: shift(explicitPoints.m_tl, -rx * 0.03, -ry * 0.16) },
+      { id: 'm_tc', label: 'Overleppe midt', role: 'mouthUpper', locked: false, start: explicitPoints.m_tc, target: shift(explicitPoints.m_tc, 0, -ry * 0.08) },
+      { id: 'm_tr', label: 'Overleppe høyre', role: 'mouthUpper', locked: false, start: explicitPoints.m_tr, target: shift(explicitPoints.m_tr, rx * 0.03, -ry * 0.16) },
+      { id: 'm_cl', label: 'Munnvik venstre', role: 'mouthCorner', locked: false, start: explicitPoints.m_cl, target: shift(explicitPoints.m_cl, -rx * 0.10, -ry * 0.22) },
+      { id: 'm_cc', label: 'Munn senter', role: 'anchor', locked: true, start: explicitPoints.m_cc, target: shift(explicitPoints.m_cc, 0, ry * 0.06) },
+      { id: 'm_cr', label: 'Munnvik høyre', role: 'mouthCorner', locked: false, start: explicitPoints.m_cr, target: shift(explicitPoints.m_cr, rx * 0.10, -ry * 0.22) },
+      { id: 'm_bl', label: 'Underleppe venstre', role: 'mouthLower', locked: false, start: explicitPoints.m_bl, target: shift(explicitPoints.m_bl, -rx * 0.02, ry * 0.28) },
+      { id: 'm_bc', label: 'Underleppe midt', role: 'mouthLower', locked: false, start: explicitPoints.m_bc, target: shift(explicitPoints.m_bc, 0, ry * 0.40) },
+      { id: 'm_br', label: 'Underleppe høyre', role: 'mouthLower', locked: false, start: explicitPoints.m_br, target: shift(explicitPoints.m_br, rx * 0.02, ry * 0.28) },
+    ];
+
+    return {
+      label: 'Munn og munnviker',
+      center,
+      radiusX,
+      radiusY,
+      points,
+      triangles,
+      useMidKeyform: false,
+    };
+  }
 
   const points: KeyformPoint[] = [
     {
@@ -221,17 +306,6 @@ function buildCalibratedMouthRig(center: Vec2, radiusX: number, radiusY: number)
       start: { x: r(cx + rx * 0.68), y: r(cy + ry * 0.72) },
       target: { x: r(cx + rx * 0.7), y: r(cy + ry * 1.05) },
     },
-  ];
-
-  const triangles: TriangleDef[] = [
-    { a: 'm_tl', b: 'm_tc', c: 'm_cc' },
-    { a: 'm_tl', b: 'm_cc', c: 'm_cl' },
-    { a: 'm_tc', b: 'm_tr', c: 'm_cr' },
-    { a: 'm_tc', b: 'm_cr', c: 'm_cc' },
-    { a: 'm_cl', b: 'm_cc', c: 'm_bc' },
-    { a: 'm_cl', b: 'm_bc', c: 'm_bl' },
-    { a: 'm_cc', b: 'm_cr', c: 'm_br' },
-    { a: 'm_cc', b: 'm_br', c: 'm_bc' },
   ];
 
   return {
@@ -335,33 +409,89 @@ function expandContourSimple(pts: Vec2[], ex: number, ey: number): Vec2[] {
   });
 }
 
-function buildBrowSceneElements(browRArch: Vec2[], browLArch: Vec2[]): SceneElement[] {
-  const browRStart = buildBrowPolygonFromArch(browRArch, 0.017);
-  const browRTarget = shiftContour(browRStart, 0.008, 0.018, true);
+function offsetPolygonOutward(pts: Vec2[], ox: number, oy: number): Vec2[] {
+  const n = pts.length;
+  if (n < 3) return pts;
+  let area = 0;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    area += a.x * b.y - b.x * a.y;
+  }
+  const sign = area >= 0 ? 1 : -1;
+  return pts.map((curr, i) => {
+    const prev = pts[(i - 1 + n) % n];
+    const next = pts[(i + 1) % n];
+    const e1x = curr.x - prev.x;
+    const e1y = curr.y - prev.y;
+    const l1 = Math.hypot(e1x, e1y) || 1;
+    const n1x = (e1y / l1) * sign;
+    const n1y = (-e1x / l1) * sign;
+    const e2x = next.x - curr.x;
+    const e2y = next.y - curr.y;
+    const l2 = Math.hypot(e2x, e2y) || 1;
+    const n2x = (e2y / l2) * sign;
+    const n2y = (-e2x / l2) * sign;
+    const nx = n1x + n2x;
+    const ny = n1y + n2y;
+    const nl = Math.hypot(nx, ny) || 1;
+    return {
+      x: Number((curr.x + (nx / nl) * ox).toFixed(4)),
+      y: Number((curr.y + (ny / nl) * oy).toFixed(4)),
+    };
+  });
+}
 
-  const browLStart = buildBrowPolygonFromArch(browLArch, 0.017);
-  const browLTarget = shiftContour(browLStart, 0.008, 0.018, false);
+function buildBrowSceneElements(
+  browRArch: Vec2[],
+  browLArch: Vec2[],
+  browRContour?: Vec2[],
+  browLContour?: Vec2[]
+): SceneElement[] {
+  const hasCustomContours = Boolean(browRContour?.length && browLContour?.length);
+  const browRStart = browRContour?.length
+    ? browRContour
+    : buildBrowPolygonFromArch(browRArch, 0.017);
+  const browRTarget = hasCustomContours
+    ? shiftContour(browRStart, 0.006, 0.014, true)
+    : shiftContour(browRStart, 0.008, 0.018, true);
+
+  const browLStart = browLContour?.length
+    ? browLContour
+    : buildBrowPolygonFromArch(browLArch, 0.017);
+  const browLTarget = hasCustomContours
+    ? shiftContour(browLStart, 0.006, 0.014, false)
+    : shiftContour(browLStart, 0.008, 0.018, false);
+
+  const skinContourR = hasCustomContours
+    ? offsetPolygonOutward(browRStart, 0.0075, 0.0080)
+    : expandContourSimple(browRStart, 0.004, 0.0045);
+  const skinContourL = hasCustomContours
+    ? offsetPolygonOutward(browLStart, 0.0075, 0.0080)
+    : expandContourSimple(browLStart, 0.004, 0.0045);
+  const skinFeatherPx = hasCustomContours ? 2.4 : 2.5;
+  const browFeatherPx = hasCustomContours ? 1.1 : 1.4;
 
   return [
     makeContourElement(
       'el_skin_brow_r',
       'Pannehud bak høyre bryn',
       10,
-      expandContourSimple(browRStart, 0.004, 0.0045),
-      expandContourSimple(browRStart, 0.004, 0.0045),
+      skinContourR,
+      skinContourR,
       'localSkinReconstruction',
       { type: 'none' },
-      { revealWhenElementIds: ['el_brow_r'], protected: true, featherPx: 2.5 }
+      { revealWhenElementIds: ['el_brow_r'], protected: true, featherPx: skinFeatherPx }
     ),
     makeContourElement(
       'el_skin_brow_l',
       'Pannehud bak venstre bryn',
       15,
-      expandContourSimple(browLStart, 0.004, 0.0045),
-      expandContourSimple(browLStart, 0.004, 0.0045),
+      skinContourL,
+      skinContourL,
       'localSkinReconstruction',
       { type: 'none' },
-      { revealWhenElementIds: ['el_brow_l'], protected: true, featherPx: 2.5 }
+      { revealWhenElementIds: ['el_brow_l'], protected: true, featherPx: skinFeatherPx }
     ),
     makeContourElement(
       'el_brow_r',
@@ -371,7 +501,7 @@ function buildBrowSceneElements(browRArch: Vec2[], browLArch: Vec2[]): SceneElem
       browRTarget,
       'poseReference',
       { type: 'browRight' },
-      { featherPx: 1.4 }
+      { featherPx: browFeatherPx }
     ),
     makeContourElement(
       'el_brow_l',
@@ -381,7 +511,7 @@ function buildBrowSceneElements(browRArch: Vec2[], browLArch: Vec2[]): SceneElem
       browLTarget,
       'poseReference',
       { type: 'browLeft' },
-      { featherPx: 1.4 }
+      { featherPx: browFeatherPx }
     ),
   ];
 }
@@ -401,8 +531,15 @@ export function buildBasePoseFromLandmarks(params: {
   mouthCenter: Vec2;
   mouthRadiusX: number;
   mouthRadiusY: number;
+  mouthPoints?: MouthPointsSpec;
   browRArch: Vec2[];
   browLArch: Vec2[];
+  browRContour?: Vec2[];
+  browLContour?: Vec2[];
+  lashStrokeWidthPx?: number;
+  lashStrokeColor?: string;
+  lashOpacity?: number;
+  lashRevealOnBlink?: boolean;
   retargetingTemplate: ParameterRetargetConfig[];
   protectedZones: ProtectedZone[];
   posture: PosePostureConfig;
@@ -412,8 +549,18 @@ export function buildBasePoseFromLandmarks(params: {
 
   const rEye = buildCalibratedEyeRig(params.rightEye);
   const lEye = buildCalibratedEyeRig(params.leftEye);
-  const mouth = buildCalibratedMouthRig(params.mouthCenter, params.mouthRadiusX, params.mouthRadiusY);
-  const browElements = buildBrowSceneElements(params.browRArch, params.browLArch);
+  const mouth = buildCalibratedMouthRig(
+    params.mouthCenter,
+    params.mouthRadiusX,
+    params.mouthRadiusY,
+    params.mouthPoints
+  );
+  const browElements = buildBrowSceneElements(
+    params.browRArch,
+    params.browLArch,
+    params.browRContour,
+    params.browLContour
+  );
 
   // Add dedicated Z-locked Lash Booster vector eyelash layers (Z >= 100) with Start 0% -> Target 100% extremes
   const lashRStart = rEye.blink.upperLidIds
@@ -429,33 +576,43 @@ export function buildBasePoseFromLandmarks(params: {
     .map((id) => lEye.blink.points.find((p) => p.id === id)?.target)
     .filter((p): p is Vec2 => Boolean(p));
 
+  const lashStrokeWidthPx = params.lashStrokeWidthPx ?? 7.5;
+  const lashOpacity = params.lashOpacity ?? 0.92;
+  const lashStrokeColor = params.lashStrokeColor ?? '#130A08';
+
   const lashR = createLashBoosterElement({
     name: 'Øyevipper venstre (bilde)',
     startContour: lashRStart,
     targetContour: lashRTarget,
     zIndex: 100,
-    strokeWidthPx: 7.5,
-    opacity: 0.92,
-    strokeColor: '#130A08',
+    strokeWidthPx: lashStrokeWidthPx,
+    opacity: lashOpacity,
+    strokeColor: lashStrokeColor,
     followEyeBlink: 'right',
     closedPath: false,
   });
   lashR.id = 'el_lash_r';
   lashR.parentBinding = { target: 'eyelidRight', followPosition: true, zAnchor: 'above' };
+  if (params.lashRevealOnBlink !== undefined && lashR.vectorStyle) {
+    lashR.vectorStyle = { ...lashR.vectorStyle, revealOnBlink: params.lashRevealOnBlink };
+  }
 
   const lashL = createLashBoosterElement({
     name: 'Øyevipper høyre (bilde)',
     startContour: lashLStart,
     targetContour: lashLTarget,
     zIndex: 105,
-    strokeWidthPx: 7.5,
-    opacity: 0.92,
-    strokeColor: '#130A08',
+    strokeWidthPx: lashStrokeWidthPx,
+    opacity: lashOpacity,
+    strokeColor: lashStrokeColor,
     followEyeBlink: 'left',
     closedPath: false,
   });
   lashL.id = 'el_lash_l';
   lashL.parentBinding = { target: 'eyelidLeft', followPosition: true, zAnchor: 'above' };
+  if (params.lashRevealOnBlink !== undefined && lashL.vectorStyle) {
+    lashL.vectorStyle = { ...lashL.vectorStyle, revealOnBlink: params.lashRevealOnBlink };
+  }
 
   const elements = [...browElements, lashR, lashL];
 

@@ -16,6 +16,7 @@ import {
   EmotionElementGroup,
   EmotionExpression,
   EmotionTimingConfig,
+  GroupTiming,
 } from '../types/studio';
 import {
   EASING_CURVE_OPTIONS,
@@ -55,6 +56,11 @@ interface EmotionExpressionsPanelProps {
   onSaveElementToStage: (id: string, stage: EmotionEditStage, group: EmotionElementGroup) => void;
   onResetMotorToStage: (id: string, stage: EmotionEditStage) => void;
   onUpdateTiming: (id: string, patch: Partial<EmotionTimingConfig>) => void;
+  onUpdateGroupTiming: (
+    id: string,
+    group: EmotionElementGroup,
+    timing: GroupTiming | undefined
+  ) => void;
   onPlayExpression: (id: string) => void;
   onStopPlayback: () => void;
 }
@@ -83,6 +89,7 @@ export function EmotionExpressionsPanel({
   onSaveElementToStage,
   onResetMotorToStage,
   onUpdateTiming,
+  onUpdateGroupTiming,
   onPlayExpression,
   onStopPlayback,
 }: EmotionExpressionsPanelProps) {
@@ -216,12 +223,20 @@ export function EmotionExpressionsPanel({
                     onClick={() => onSelectExpression(expr.id)}
                     className="flex-1 min-w-0 text-left"
                   >
-                    <div
-                      className={`text-[12.5px] font-medium truncate ${
-                        isSel ? 'text-[#F1F4F8]' : 'text-[#F1F4F8]/85'
-                      }`}
-                    >
-                      {expr.name}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`text-[12.5px] font-medium truncate ${
+                          isSel ? 'text-[#F1F4F8]' : 'text-[#F1F4F8]/85'
+                        }`}
+                      >
+                        {expr.name}
+                      </span>
+                      {expr.targetImage && (
+                        <span
+                          className="w-1.5 h-1.5 rounded-full bg-[#22C55E] shrink-0"
+                          title="Har målbilde"
+                        />
+                      )}
                     </div>
                     <div className="text-[11px] font-mono tabular-nums text-[#8E97A8] truncate">
                       {timingSummary}
@@ -570,6 +585,139 @@ export function EmotionExpressionsPanel({
                   ))}
                 </div>
               </div>
+
+              {/* Per-Element Timing (Delay + In-duration per enabled group) */}
+              {EMOTION_ELEMENT_GROUPS.some((g) => selected.enabledGroups[g.id]) && (
+                <div className="space-y-2 pt-2.5 border-t border-white/[0.06]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium text-[#F1F4F8]">
+                      Tid per element
+                    </span>
+                    <span className="text-[10.5px] text-[#8E97A8]">Forsinkelse · Inn-tid</span>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    {EMOTION_ELEMENT_GROUPS.filter((grp) => selected.enabledGroups[grp.id]).map(
+                      (grp) => {
+                        const gt = selected.groupTiming?.[grp.id];
+                        const delayTenths = gt?.delayTenths ?? 0;
+                        const durationTenths = gt?.durationTenths ?? selected.timing.inDurationTenths;
+                        const isCustom =
+                          gt !== undefined &&
+                          (gt.delayTenths !== 0 ||
+                            gt.durationTenths !== selected.timing.inDurationTenths);
+
+                        return (
+                          <div
+                            key={grp.id}
+                            className="px-2 py-1.5 rounded-md bg-[#0B0D11]/80 border border-white/[0.06] space-y-1"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11.5px] font-medium text-[#F1F4F8]/90">
+                                {grp.label}
+                              </span>
+                              {isCustom && (
+                                <button
+                                  type="button"
+                                  onClick={() => onUpdateGroupTiming(selected.id, grp.id, undefined)}
+                                  title="Tilbakestill til standard inn-tid"
+                                  className="text-[10px] text-[#8E97A8] hover:text-[#E59A3C] transition-colors"
+                                >
+                                  Standard
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              {/* Forsinkelse */}
+                              <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                                <span className="text-[#8E97A8]">Fors.</span>
+                                <div className="flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateGroupTiming(selected.id, grp.id, {
+                                        delayTenths: clamp(delayTenths - 1, 0, 50),
+                                        durationTenths,
+                                      })
+                                    }
+                                    aria-label={`Reduser forsinkelse for ${grp.label}`}
+                                    className="p-0.5 bg-[#12151C] hover:bg-[#191D26] text-[#8E97A8] hover:text-[#F1F4F8] border border-white/[0.08] rounded"
+                                  >
+                                    <Minus className="w-2.5 h-2.5" aria-hidden="true" />
+                                  </button>
+                                  <span
+                                    className={`w-10 text-center font-mono tabular-nums text-[11px] ${
+                                      delayTenths > 0 ? 'text-[#E59A3C]' : 'text-[#8E97A8]'
+                                    }`}
+                                  >
+                                    {formatTenthsSeconds(delayTenths)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateGroupTiming(selected.id, grp.id, {
+                                        delayTenths: clamp(delayTenths + 1, 0, 50),
+                                        durationTenths,
+                                      })
+                                    }
+                                    aria-label={`Øk forsinkelse for ${grp.label}`}
+                                    className="p-0.5 bg-[#12151C] hover:bg-[#191D26] text-[#8E97A8] hover:text-[#F1F4F8] border border-white/[0.08] rounded"
+                                  >
+                                    <Plus className="w-2.5 h-2.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Inn-tid */}
+                              <div className="flex items-center justify-between gap-1 text-[10.5px]">
+                                <span className="text-[#8E97A8]">Inn</span>
+                                <div className="flex items-center gap-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateGroupTiming(selected.id, grp.id, {
+                                        delayTenths,
+                                        durationTenths: clamp(durationTenths - 1, 1, 100),
+                                      })
+                                    }
+                                    aria-label={`Reduser inn-tid for ${grp.label}`}
+                                    className="p-0.5 bg-[#12151C] hover:bg-[#191D26] text-[#8E97A8] hover:text-[#F1F4F8] border border-white/[0.08] rounded"
+                                  >
+                                    <Minus className="w-2.5 h-2.5" aria-hidden="true" />
+                                  </button>
+                                  <span
+                                    className={`w-10 text-center font-mono tabular-nums text-[11px] ${
+                                      durationTenths !== selected.timing.inDurationTenths
+                                        ? 'text-[#E59A3C]'
+                                        : 'text-[#F1F4F8]/90'
+                                    }`}
+                                  >
+                                    {formatTenthsSeconds(durationTenths)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateGroupTiming(selected.id, grp.id, {
+                                        delayTenths,
+                                        durationTenths: clamp(durationTenths + 1, 1, 100),
+                                      })
+                                    }
+                                    aria-label={`Øk inn-tid for ${grp.label}`}
+                                    className="p-0.5 bg-[#12151C] hover:bg-[#191D26] text-[#8E97A8] hover:text-[#F1F4F8] border border-white/[0.08] rounded"
+                                  >
+                                    <Plus className="w-2.5 h-2.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      }
+                    )}
+                  </div>
+                </div>
+              )}
 
               {/* Optional Auto-Return to Neutral */}
               <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">

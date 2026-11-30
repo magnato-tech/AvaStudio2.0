@@ -67,6 +67,7 @@ import {
 import { BlendshapeKey } from '../types/studio';
 import { ElementEditor } from './ElementEditor';
 import { ElementInspectorPanel } from './ElementInspectorPanel';
+import { ExpressionMeshEditor } from './ExpressionMeshEditor';
 
 interface ArtMeshEditorProps {
   pose: BasePose;
@@ -77,6 +78,7 @@ interface ArtMeshEditorProps {
   onRedo: () => void;
   onUpdatePose: (updater: (prev: BasePose) => BasePose, recordHistory?: boolean) => void;
   onNotify: (msg: string) => void;
+  expressionRequest?: { expressionId: string; nonce: number };
 }
 
 type EditorTool = 'point' | 'draw' | 'region' | 'pan';
@@ -93,12 +95,21 @@ export function ArtMeshEditor({
   onRedo,
   onUpdatePose,
   onNotify,
+  expressionRequest,
 }: ArtMeshEditorProps) {
   const [calibrationKind, setCalibrationKind] = useState<CalibrationTargetKind>('elements');
+  const [expressionMode, setExpressionMode] = useState<boolean>(false);
   const [activeEye, setActiveEye] = useState<EyeSelection>('both');
   const [editStage, setEditStage] = useState<KeyformStage>('target');
   const [t, setT] = useState<number>(1);
   const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(false);
+
+  // Switch to Uttrykk (mål) tab when requested externally (e.g. from Micromimicry)
+  useEffect(() => {
+    if (!expressionRequest?.expressionId) return;
+    setExpressionMode(true);
+    setIsPlayingPreview(false);
+  }, [expressionRequest?.expressionId, expressionRequest?.nonce]);
   const [tool, setTool] = useState<EditorTool>('point');
   const [viewLayout, setViewLayout] = useState<ViewLayout>('single');
 
@@ -286,6 +297,14 @@ export function ArtMeshEditor({
       selectedElement,
     ]
   );
+
+  const lastPoseIdRef = useRef<string>(pose.id);
+  useEffect(() => {
+    if (lastPoseIdRef.current !== pose.id) {
+      lastPoseIdRef.current = pose.id;
+      focusCamera(calibrationKind, activeEye);
+    }
+  }, [pose.id, calibrationKind, activeEye, focusCamera]);
 
   // Smooth ping-pong preview animation (0 -> 1 -> 0)
   useEffect(() => {
@@ -1576,6 +1595,7 @@ export function ArtMeshEditor({
                 key={item.id}
                 type="button"
                 onClick={() => {
+                  setExpressionMode(false);
                   setCalibrationKind(item.id);
                   setIsPlayingPreview(false);
                   if (item.id !== 'elements' && tool === 'draw') {
@@ -1589,7 +1609,7 @@ export function ArtMeshEditor({
                   focusCamera(item.id, activeEye);
                 }}
                 className={`px-2.5 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
-                  calibrationKind === item.id
+                  !expressionMode && calibrationKind === item.id
                     ? 'bg-[#191D26] text-[#F1F4F8]'
                     : 'text-[#8E97A8] hover:text-[#F1F4F8]'
                 }`}
@@ -1597,8 +1617,24 @@ export function ArtMeshEditor({
                 {item.label}
               </button>
             ))}
+            <button
+              type="button"
+              onClick={() => {
+                setExpressionMode(true);
+                setIsPlayingPreview(false);
+              }}
+              className={`px-2.5 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
+                expressionMode
+                  ? 'bg-[#E59A3C] text-[#0B0D11]'
+                  : 'text-[#8E97A8] hover:text-[#F1F4F8]'
+              }`}
+            >
+              Uttrykk (mål)
+            </button>
           </div>
 
+          {!expressionMode && (
+            <>
           {/* Eye side selector (eyelid & iris/gaze modes) */}
           {(calibrationKind === 'blink' || calibrationKind === 'heavyLid' || calibrationKind === 'gaze') && (
             <div className="flex items-center p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
@@ -1722,9 +1758,16 @@ export function ArtMeshEditor({
               ))}
             </div>
           )}
+            </>
+          )}
         </div>
 
         {/* Tools, Mirror, Layout, Undo/Redo */}
+        {expressionMode ? (
+          <div className="text-[11.5px] text-[#8E97A8]">
+            Finjustering per uttrykk — lagres bare som forskyvninger på valgt uttrykk
+          </div>
+        ) : (
         <div className="flex items-center gap-2">
           <div className="flex items-center p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
             <button
@@ -1866,9 +1909,19 @@ export function ArtMeshEditor({
             </button>
           </div>
         </div>
+        )}
       </div>
 
-      {/* Main Content Area: Center Canvas + Bottom 5-Stop Strip | Right Inspector */}
+      {/* Main Content Area: Uttrykk (mål) mode OR normal Center Canvas + Bottom 5-Stop Strip | Right Inspector */}
+      {expressionMode ? (
+        <ExpressionMeshEditor
+          pose={pose}
+          assets={assets}
+          onUpdatePose={onUpdatePose}
+          onNotify={onNotify}
+          expressionRequest={expressionRequest}
+        />
+      ) : (
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {/* Left/Center Column */}
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
@@ -2902,6 +2955,7 @@ export function ArtMeshEditor({
           </section>
         </aside>
       </div>
+      )}
     </div>
   );
 }

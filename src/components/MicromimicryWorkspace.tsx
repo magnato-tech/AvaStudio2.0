@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Layers,
+  Link2,
   Pause,
   Play,
   Radio,
@@ -9,6 +11,9 @@ import {
   SkipBack,
   SkipForward,
   Sliders,
+  Sparkles,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   BasePose,
@@ -17,10 +22,13 @@ import {
   EmotionElementGroup,
   EmotionExpression,
   EmotionTimingConfig,
+  ExpressionRenderOverlay,
+  GroupTiming,
   PlayerSignal,
 } from '../types/studio';
 import { LoadedPoseAssets } from '../engine/sheetSlicer';
 import { renderAvaFrame } from '../engine/avaRenderer';
+import { getExpressionTargetOverlay } from '../engine/rigEvaluator';
 import {
   applyPlayerSignal,
   evaluateTestSequence,
@@ -48,11 +56,14 @@ import {
   EmotionEditStage,
   EmotionExpressionsPanel,
 } from './EmotionExpressionsPanel';
+import { ExpressionTargetView, useExpressionImage } from './ExpressionTargetView';
 
 interface MicromimicryWorkspaceProps {
+  projectId?: string;
   pose: BasePose;
   assets: LoadedPoseAssets | null;
   onUpdatePose: (updater: (prev: BasePose) => BasePose, recordHistory?: boolean) => void;
+  onOpenExpressionMesh?: (expressionId: string) => void;
   onNotify: (msg: string) => void;
 }
 
@@ -74,9 +85,11 @@ const PHASE_LABELS: Record<'in' | 'hold' | 'return' | 'done', string> = {
 };
 
 export function MicromimicryWorkspace({
+  projectId,
   pose,
   assets,
   onUpdatePose,
+  onOpenExpressionMesh,
   onNotify,
 }: MicromimicryWorkspaceProps) {
   const [rightTab, setRightTab] = useState<InspectorSubTab>('parameters');
@@ -85,6 +98,15 @@ export function MicromimicryWorkspace({
   const [timeMs, setTimeMs] = useState<number>(0);
   const [naturalVariation, setNaturalVariation] = useState<boolean>(false);
   const [manualMode, setManualMode] = useState<boolean>(true);
+
+  // Side-by-side overlay & synced zoom state
+  const [showOverlay, setShowOverlay] = useState<boolean>(false);
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(0.45);
+  const [syncZoom, setSyncZoom] = useState<boolean>(true);
+  const [stageZoom, setStageZoom] = useState<number>(1);
+  const [stagePan, setStagePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const figureViewportRef = useRef<HTMLDivElement | null>(null);
+  const panDragRef = useRef<{ clientX: number; clientY: number; panX: number; panY: number } | null>(null);
 
   const neutralBaseline = useMemo(() => getPoseNeutralBaseline(pose), [pose]);
   const expressions = useMemo(() => getPoseEmotionExpressions(pose), [pose]);
@@ -99,12 +121,18 @@ export function MicromimicryWorkspace({
     [expressions, selectedEmotionId]
   );
 
+  const selectedTargetImageUrl = useExpressionImage(
+    selectedExpression?.targetImage?.imageId,
+    projectId
+  );
+
   // Start in neutral resting pose so user immediately sees Ava calm & ready to test emotions
   const [values, setValues] = useState<BlendshapeValues>(() => ({ ...neutralBaseline }));
   const [fps, setFps] = useState<number>(0);
 
   // Active timed emotion playback state
   const [playingExpressionId, setPlayingExpressionId] = useState<string | null>(null);
+  const [playbackOverlay, setPlaybackOverlay] = useState<ExpressionRenderOverlay | null>(null);
   const [playbackProgress, setPlaybackProgress] = useState<{
     phase: 'in' | 'hold' | 'return' | 'done';
     elapsedMs: number;
@@ -134,6 +162,7 @@ export function MicromimicryWorkspace({
   const stopEmotionPlayback = useCallback(() => {
     emotionPlaybackRef.current = null;
     setPlayingExpressionId(null);
+    setPlaybackOverlay(null);
     setPlaybackProgress(null);
   }, []);
 
@@ -190,6 +219,14 @@ export function MicromimicryWorkspace({
         const elapsed = now - pb.startTs;
         const res = evaluateEmotionPlayback(pb.expr, pb.neutralSnapshot, elapsed);
         setValues(res.values);
+        if (pb.expr.meshOffsets && res.groupWeights) {
+          setPlaybackOverlay({
+            meshOffsets: pb.expr.meshOffsets,
+            groupWeights: res.groupWeights,
+          });
+        } else {
+          setPlaybackOverlay(null);
+        }
         setPlaybackProgress({
           phase: res.phase,
           elapsedMs: Math.min(elapsed, res.totalDurationMs),
@@ -198,6 +235,7 @@ export function MicromimicryWorkspace({
         if (res.done) {
           emotionPlaybackRef.current = null;
           setPlayingExpressionId(null);
+          setPlaybackOverlay(null);
           setPlaybackProgress(null);
           return;
         }
@@ -249,6 +287,17 @@ export function MicromimicryWorkspace({
     }
   }, [timeMs, naturalVariation, manualMode, pose.retargeting, neutralBaseline]);
 
+  // Active render overlay: during timed playback use groupWeights; at Mål stage use full expression overlay
+  const activeOverlay = useMemo<ExpressionRenderOverlay | undefined>(() => {
+    if (playingExpressionId) {
+      return playbackOverlay ?? undefined;
+    }
+    if (manualMode && emotionEditStage === 'target' && selectedExpression) {
+      return getExpressionTargetOverlay(selectedExpression);
+    }
+    return undefined;
+  }, [playingExpressionId, playbackOverlay, manualMode, emotionEditStage, selectedExpression]);
+
   // Render Ava Engine Frame
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -259,8 +308,8 @@ export function MicromimicryWorkspace({
     }
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
-    renderAvaFrame(ctx, pose, assets, values);
-  }, [assets, pose, values]);
+    renderAvaFrame(ctx, pose, assets, values, activeOverlay);
+  }, [assets, pose, values, activeOverlay]);
 
   // --- Emotion Expressions Panel Handlers ---
   const handleLoadExpressionStage = useCallback(
@@ -572,6 +621,42 @@ export function MicromimicryWorkspace({
     [updateExpressions]
   );
 
+  const handleUpdateGroupTiming = useCallback(
+    (id: string, group: EmotionElementGroup, timing: GroupTiming | undefined) => {
+      updateExpressions(
+        (list) =>
+          list.map((item) => {
+            if (item.id !== id) return item;
+            const nextGroupTiming = { ...(item.groupTiming ?? {}) };
+            if (timing === undefined) {
+              delete nextGroupTiming[group];
+            } else {
+              nextGroupTiming[group] = timing;
+            }
+            const hasAny = Object.keys(nextGroupTiming).length > 0;
+            return {
+              ...item,
+              groupTiming: hasAny ? nextGroupTiming : undefined,
+            };
+          }),
+        false
+      );
+    },
+    [updateExpressions]
+  );
+
+  const handlePatchSelectedExpression = useCallback(
+    (patch: Partial<EmotionExpression>) => {
+      if (!selectedExpression) return;
+      updateExpressions(
+        (list) =>
+          list.map((item) => (item.id === selectedExpression.id ? { ...item, ...patch } : item)),
+        true
+      );
+    },
+    [selectedExpression, updateExpressions]
+  );
+
   const handlePlayExpression = useCallback(
     (id: string) => {
       const expr = expressions.find((e) => e.id === id);
@@ -739,28 +824,46 @@ export function MicromimicryWorkspace({
         onSaveElementToStage={handleSaveElementToStage}
         onResetMotorToStage={handleResetMotorToStage}
         onUpdateTiming={handleUpdateTiming}
+        onUpdateGroupTiming={handleUpdateGroupTiming}
         onPlayExpression={handlePlayExpression}
         onStopPlayback={stopEmotionPlayback}
       />
 
-      {/* Center Column: Live Portrait Stage & Deterministic Timeline */}
+      {/* Center Column: Live Portrait Stage (Side-by-side with Target Image) & Deterministic Timeline */}
       <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
-        {/* Stage Header Info (clean unboxed metadata + live emotion progress rail) */}
-        <div className="shrink-0 relative px-5 py-3 border-b border-white/[0.08] bg-[#12151C] flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 text-[12.5px] min-w-0">
-            <span className="font-semibold text-[#F1F4F8] whitespace-nowrap">{pose.label}</span>
-            <span className="text-[#8E97A8]" aria-hidden="true">·</span>
-            <span className="text-[#8E97A8] font-mono tabular-nums truncate">
+        {/* Stage Header: Start / Mål Tabs + Quick Actions */}
+        <div className="shrink-0 relative px-4 py-2.5 border-b border-white/[0.08] bg-[#12151C] flex flex-wrap items-center justify-between gap-2.5">
+          {/* Prominent Start / Mål Tabs above the stage */}
+          <div className="flex items-center gap-2 min-w-0">
+            <div className="inline-flex p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
+              <button
+                type="button"
+                onClick={() => handleChangeEditStage('start')}
+                className={`px-3 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
+                  emotionEditStage === 'start'
+                    ? 'bg-[#191D26] text-[#F1F4F8]'
+                    : 'text-[#8E97A8] hover:text-[#F1F4F8]'
+                }`}
+              >
+                Start ({pose.label})
+              </button>
+              <button
+                type="button"
+                onClick={() => handleChangeEditStage('target')}
+                className={`px-3 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
+                  emotionEditStage === 'target'
+                    ? 'bg-[#E59A3C] text-[#0B0D11]'
+                    : 'text-[#8E97A8] hover:text-[#F1F4F8]'
+                }`}
+              >
+                Mål ({selectedExpression?.name ?? 'Uttrykk'})
+              </button>
+            </div>
+
+            <span className="hidden xl:inline text-[11.5px] text-[#8E97A8] font-mono tabular-nums truncate">
               {stageStatusText}
+              {fps > 0 ? ` · ${fps} fps` : ''}
             </span>
-            {fps > 0 && (
-              <>
-                <span className="text-[#8E97A8]" aria-hidden="true">·</span>
-                <span className="font-mono tabular-nums text-[11.5px] text-[#8E97A8] whitespace-nowrap">
-                  {fps} fps
-                </span>
-              </>
-            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -794,33 +897,219 @@ export function MicromimicryWorkspace({
           )}
         </div>
 
-        {/* Live Portrait Stage */}
-        <div className="flex-1 min-h-0 flex items-center justify-center p-4 relative overflow-hidden">
-          {!assets ? (
-            <div className="text-[13px] text-[#8E97A8]">Laster Ava Engine…</div>
-          ) : (
-            <div className="h-full max-w-full aspect-square relative rounded-lg overflow-hidden border border-white/[0.08] bg-[#0F1218]">
-              <canvas
-                ref={canvasRef}
-                onPointerDown={(e) => {
-                  gazeDraggingRef.current = true;
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  updateGazeFromPointer(e);
-                }}
-                onPointerMove={(e) => {
-                  if (gazeDraggingRef.current) updateGazeFromPointer(e);
-                }}
-                onPointerUp={() => {
-                  gazeDraggingRef.current = false;
-                }}
-                className="w-full h-full object-contain block cursor-crosshair select-none touch-none"
-                aria-label="Ava Pose A mikromimikk-avspiller. Klikk eller dra for å styre blikkretning."
-              />
-              <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded bg-[#0B0D11]/80 border border-white/[0.08] text-[11.5px] text-[#8E97A8] pointer-events-none">
-                Klikk/dra på bildet for å styre blikkmål · Hode og skuldre forblir låst i Pose A
+        {/* Side-by-Side Stage: Left = Live Figure Canvas, Right = ExpressionTargetView */}
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex items-center justify-center">
+            {!assets ? (
+              <div className="text-[13px] text-[#8E97A8]">Laster Ava Engine…</div>
+            ) : (
+              <div className="w-full max-w-[1040px] grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
+                {/* Left Card: Live Figure Canvas */}
+                <div className="flex flex-col rounded-2xl border border-slate-800 bg-slate-950/90 overflow-hidden shadow-xl">
+                  <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-slate-900/70">
+                    <div className="min-w-0 flex items-center gap-1.5">
+                      <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#22C55E] shrink-0" />
+                      <span className="text-[11px] font-semibold text-slate-200 truncate">
+                        {`«${pose.label} · ${
+                          playingExpr
+                            ? playingExpr.name
+                            : emotionEditStage === 'start'
+                              ? 'Start'
+                              : 'Mål'
+                        }»`}
+                      </span>
+                    </div>
+                    {stageZoom > 1.01 && (
+                      <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                        {Math.round(stageZoom * 100)} %
+                      </span>
+                    )}
+                  </div>
+
+                  <div
+                    ref={figureViewportRef}
+                    onWheel={(e) => {
+                      e.preventDefault();
+                      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+                      const nextZoom = clamp(Number((stageZoom * factor).toFixed(3)), 1, 4);
+                      setStageZoom(nextZoom);
+                      if (nextZoom <= 1.001) setStagePan({ x: 0, y: 0 });
+                    }}
+                    className="relative w-full aspect-square bg-[#0B0F17] overflow-hidden select-none"
+                  >
+                    <div
+                      className="w-full h-full relative origin-center transition-transform duration-75"
+                      style={{
+                        transform: `scale(${stageZoom.toFixed(4)}) translate(${(stagePan.x * 100).toFixed(2)}%, ${(stagePan.y * 100).toFixed(2)}%)`,
+                      }}
+                    >
+                      <canvas
+                        ref={canvasRef}
+                        onPointerDown={(e) => {
+                          if (stageZoom > 1.01) {
+                            e.currentTarget.setPointerCapture(e.pointerId);
+                            panDragRef.current = {
+                              clientX: e.clientX,
+                              clientY: e.clientY,
+                              panX: stagePan.x,
+                              panY: stagePan.y,
+                            };
+                            return;
+                          }
+                          gazeDraggingRef.current = true;
+                          e.currentTarget.setPointerCapture(e.pointerId);
+                          updateGazeFromPointer(e);
+                        }}
+                        onPointerMove={(e) => {
+                          if (panDragRef.current && figureViewportRef.current) {
+                            const rect = figureViewportRef.current.getBoundingClientRect();
+                            if (rect.width > 0 && rect.height > 0) {
+                              const dx = (e.clientX - panDragRef.current.clientX) / (rect.width * stageZoom);
+                              const dy = (e.clientY - panDragRef.current.clientY) / (rect.height * stageZoom);
+                              const maxPan = Math.max(0, (stageZoom - 1) / (2 * stageZoom));
+                              setStagePan({
+                                x: clamp(panDragRef.current.panX + dx, -maxPan, maxPan),
+                                y: clamp(panDragRef.current.panY + dy, -maxPan, maxPan),
+                              });
+                            }
+                            return;
+                          }
+                          if (gazeDraggingRef.current) updateGazeFromPointer(e);
+                        }}
+                        onPointerUp={(e) => {
+                          gazeDraggingRef.current = false;
+                          panDragRef.current = null;
+                          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture(e.pointerId);
+                          }
+                        }}
+                        className={`w-full h-full object-contain block select-none touch-none ${
+                          stageZoom > 1.01 ? 'cursor-grab active:cursor-grabbing' : 'cursor-crosshair'
+                        }`}
+                        aria-label="Live figurvisning. Klikk/dra for å styre blikk eller panorere ved zoom."
+                      />
+
+                      {/* Semi-transparent Target Image Overlay */}
+                      {showOverlay && selectedTargetImageUrl && (
+                        <img
+                          src={selectedTargetImageUrl}
+                          alt=""
+                          draggable={false}
+                          className="absolute inset-0 w-full h-full object-contain origin-center pointer-events-none"
+                          style={{
+                            opacity: overlayOpacity,
+                            transform: `translate(${((selectedExpression?.targetImage?.registration.offsetX ?? 0) * 100).toFixed(2)}%, ${((selectedExpression?.targetImage?.registration.offsetY ?? 0) * 100).toFixed(2)}%) scale(${(selectedExpression?.targetImage?.registration.scale ?? 1).toFixed(4)})`,
+                          }}
+                        />
+                      )}
+                    </div>
+
+                    <div className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-[#0B0D11]/80 border border-white/[0.08] text-[10.5px] text-[#8E97A8] pointer-events-none">
+                      {stageZoom > 1.01
+                        ? 'Dra for å panorere · Scroll for å zoome'
+                        : 'Klikk/dra for blikkmål · Scroll for å zoome'}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Right Card: Target Image View */}
+                <ExpressionTargetView
+                  pose={pose}
+                  expression={selectedExpression}
+                  onUpdateExpression={handlePatchSelectedExpression}
+                  showRegistration={true}
+                  viewZoom={syncZoom ? stageZoom : 1}
+                  viewPan={syncZoom ? stagePan : { x: 0, y: 0 }}
+                  onViewZoomChange={syncZoom ? setStageZoom : undefined}
+                  onViewPanChange={syncZoom ? setStagePan : undefined}
+                  projectId={projectId}
+                  onNotify={onNotify}
+                />
               </div>
+            )}
+          </div>
+
+          {/* Stage View Controls Bar: Overlegg + Opacity + Synkronisert zoom */}
+          <div className="shrink-0 px-4 py-2 border-t border-white/[0.06] bg-[#0F1218] flex flex-wrap items-center justify-between gap-3 text-[11.5px]">
+            <div className="flex flex-wrap items-center gap-3">
+              <label className="inline-flex items-center gap-1.5 text-[#F1F4F8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={showOverlay}
+                  disabled={!selectedTargetImageUrl}
+                  onChange={(e) => setShowOverlay(e.target.checked)}
+                  className="accent-[#E59A3C] w-3.5 h-3.5 rounded disabled:opacity-40"
+                />
+                <Layers className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
+                <span className={!selectedTargetImageUrl ? 'text-[#8E97A8]' : ''}>Overlegg</span>
+              </label>
+
+              {showOverlay && selectedTargetImageUrl && (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={0.9}
+                    step={0.05}
+                    value={overlayOpacity}
+                    onChange={(e) => setOverlayOpacity(parseFloat(e.target.value))}
+                    className="studio-slider w-24"
+                    aria-label="Gjennomsiktighet på målbildeoverlegg"
+                  />
+                  <span className="font-mono tabular-nums text-[11px] text-[#8E97A8] w-9">
+                    {Math.round(overlayOpacity * 100)} %
+                  </span>
+                </div>
+              )}
+
+              <label className="inline-flex items-center gap-1.5 text-[#F1F4F8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={syncZoom}
+                  onChange={(e) => setSyncZoom(e.target.checked)}
+                  className="accent-[#E59A3C] w-3.5 h-3.5 rounded"
+                />
+                <Link2 className="w-3.5 h-3.5 text-[#8E97A8]" aria-hidden="true" />
+                <span>Synkronisert zoom</span>
+              </label>
             </div>
-          )}
+
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = clamp(Number((stageZoom / 1.25).toFixed(2)), 1, 4);
+                  setStageZoom(next);
+                  if (next <= 1.001) setStagePan({ x: 0, y: 0 });
+                }}
+                disabled={stageZoom <= 1.01}
+                aria-label="Zoom ut"
+                className="p-1 bg-[#191D26] hover:bg-[#212633] disabled:opacity-40 text-[#F1F4F8] border border-white/[0.08] rounded"
+              >
+                <ZoomOut className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setStageZoom(1);
+                  setStagePan({ x: 0, y: 0 });
+                }}
+                title="Tilbakestill zoom til 100 %"
+                className="px-2 py-0.5 font-mono tabular-nums text-[11px] text-[#F1F4F8] bg-[#191D26] hover:bg-[#212633] border border-white/[0.08] rounded"
+              >
+                {Math.round(stageZoom * 100)} %
+              </button>
+              <button
+                type="button"
+                onClick={() => setStageZoom((z) => clamp(Number((z * 1.25).toFixed(2)), 1, 4))}
+                disabled={stageZoom >= 3.99}
+                aria-label="Zoom inn"
+                className="p-1 bg-[#191D26] hover:bg-[#212633] disabled:opacity-40 text-[#F1F4F8] border border-white/[0.08] rounded"
+              >
+                <ZoomIn className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
         </div>
 
         {/* Deterministic First Test Sequence Timeline (MVP 1) */}
@@ -989,25 +1278,38 @@ export function MicromimicryWorkspace({
         <div className="flex-1 overflow-y-auto p-4 space-y-5">
           {rightTab === 'parameters' ? (
             <>
-              {/* Active Motor Context Strip */}
+              {/* Active Motor Context Strip + Finjuster i ArtMesh button */}
               {selectedExpression && (
-                <div className="pb-3 border-b border-white/[0.08] flex items-center justify-between gap-2">
-                  <div className="min-w-0">
-                    <div className="text-[12px] font-medium text-[#F1F4F8] truncate">
-                      {selectedExpression.name}
+                <div className="pb-3 border-b border-white/[0.08] space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-medium text-[#F1F4F8] truncate">
+                        {selectedExpression.name}
+                      </div>
+                      <div className="text-[11px] text-[#8E97A8]">
+                        Redigerer {emotionEditStage === 'start' ? 'Start (0 %)' : 'Mål (100 %)'}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[#8E97A8]">
-                      Redigerer {emotionEditStage === 'start' ? 'Start (0 %)' : 'Mål (100 %)'}
-                    </div>
+                    {hasUnsavedMotorChanges && (
+                      <button
+                        type="button"
+                        onClick={() => handleSaveAllToStage(selectedExpression.id, emotionEditStage)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium bg-[#E59A3C] text-[#0B0D11] hover:bg-[#EEA94F] rounded-md transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Save className="w-3 h-3" aria-hidden="true" />
+                        Lagre
+                      </button>
+                    )}
                   </div>
-                  {hasUnsavedMotorChanges && (
+
+                  {onOpenExpressionMesh && (
                     <button
                       type="button"
-                      onClick={() => handleSaveAllToStage(selectedExpression.id, emotionEditStage)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11.5px] font-medium bg-[#E59A3C] text-[#0B0D11] hover:bg-[#EEA94F] rounded-md transition-colors whitespace-nowrap shrink-0"
+                      onClick={() => onOpenExpressionMesh(selectedExpression.id)}
+                      className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[12px] font-medium bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-[#E59A3C]/40 rounded-md transition-colors whitespace-nowrap"
                     >
-                      <Save className="w-3 h-3" aria-hidden="true" />
-                      Lagre
+                      <Sparkles className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
+                      Finjuster i ArtMesh (dette uttrykket)
                     </button>
                   )}
                 </div>

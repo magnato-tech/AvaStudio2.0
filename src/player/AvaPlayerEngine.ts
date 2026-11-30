@@ -5,6 +5,7 @@ import {
   BlendshapeValues,
   CharacterProject,
   EmotionExpression,
+  ExpressionRenderOverlay,
   PoseTransition,
 } from '../types/studio';
 import { renderAvaFrame } from '../engine/avaRenderer';
@@ -18,6 +19,7 @@ import {
   evaluatePoseTransitionLayers,
   findTransitionBetweenPoses,
 } from '../engine/poseTransitions';
+import { hasAnyMeshOffsets } from '../engine/rigEvaluator';
 import { LoadedPoseAssets, loadPoseAssets } from '../engine/sheetSlicer';
 
 export type AvaPlayerCommand =
@@ -45,6 +47,8 @@ interface ActivePoseTransition {
   reversed: boolean;
   startTs: number;
   durationMs: number;
+  fromValues: BlendshapeValues;
+  fromOverlay?: ExpressionRenderOverlay;
 }
 
 interface ActiveExpressionPlayback {
@@ -73,6 +77,7 @@ export class AvaPlayerEngine {
 
   private activeExpression: ActiveExpressionPlayback | null = null;
   private activePoseTransition: ActivePoseTransition | null = null;
+  private currentOverlay: ExpressionRenderOverlay | undefined = undefined;
 
   private blinkStartTs: number | null = null;
   private nextAutoBlinkTs: number = performance.now() + 2600;
@@ -118,6 +123,7 @@ export class AvaPlayerEngine {
     this.poseAssets.clear();
     this.activeExpression = null;
     this.activePoseTransition = null;
+    this.currentOverlay = undefined;
 
     const defaultPose =
       character.poses.find((p) => p.id === character.defaultPoseId) ?? character.poses[0];
@@ -155,6 +161,7 @@ export class AvaPlayerEngine {
 
     if (cmd.type === 'neutral') {
       this.activeExpression = null;
+      this.currentOverlay = undefined;
       this.targetValues = { ...getPoseNeutralBaseline(this.activePose) };
       this.emitStatus();
       return;
@@ -195,10 +202,13 @@ export class AvaPlayerEngine {
         reversed: match ? match.reversed : false,
         startTs: performance.now(),
         durationMs: Math.max(120, durTenths * 100),
+        fromValues: { ...this.currentValues },
+        fromOverlay: this.currentOverlay,
       };
 
       this.activePose = targetPose;
       this.activeExpression = null;
+      this.currentOverlay = undefined;
       const nextNeutral = getPoseNeutralBaseline(targetPose);
       this.currentValues = { ...nextNeutral };
       this.targetValues = { ...nextNeutral };
@@ -250,6 +260,7 @@ export class AvaPlayerEngine {
       }
 
       this.activeExpression = null;
+      this.currentOverlay = undefined;
       this.targetValues = {
         ...this.targetValues,
         eyeLookOutLeft: clamp(gx, 0, 1),
@@ -266,6 +277,7 @@ export class AvaPlayerEngine {
 
     if (cmd.type === 'activity') {
       this.activeExpression = null;
+      this.currentOverlay = undefined;
       const base = getPoseNeutralBaseline(this.activePose);
       if (cmd.state === 'idle' || cmd.state === 'listening') {
         this.targetValues = { ...base };
@@ -365,12 +377,21 @@ export class AvaPlayerEngine {
     // 1. Evaluate active timed expression or smoothly damp toward targetValues
     if (this.activeExpression) {
       const elapsed = now - this.activeExpression.startTs;
+      const expr = this.activeExpression.expr;
       const res = evaluateEmotionPlayback(
-        this.activeExpression.expr,
+        expr,
         this.activeExpression.neutralSnapshot,
         elapsed
       );
       this.currentValues = { ...res.values };
+      if (expr.meshOffsets && hasAnyMeshOffsets(expr.meshOffsets) && res.weight > 1e-5) {
+        this.currentOverlay = {
+          meshOffsets: expr.meshOffsets,
+          groupWeights: { ...res.groupWeights },
+        };
+      } else {
+        this.currentOverlay = undefined;
+      }
       if (res.done) {
         this.targetValues = { ...res.values };
         this.activeExpression = null;
@@ -446,9 +467,16 @@ export class AvaPlayerEngine {
           this.offFrom.getContext('2d')!,
           trState.fromPose,
           fromAssets,
-          getPoseNeutralBaseline(trState.fromPose)
+          trState.fromValues,
+          trState.fromOverlay
         );
-        renderAvaFrame(this.offTo.getContext('2d')!, trState.toPose, toAssets, frameValues);
+        renderAvaFrame(
+          this.offTo.getContext('2d')!,
+          trState.toPose,
+          toAssets,
+          frameValues,
+          this.currentOverlay
+        );
 
         const layers = evaluatePoseTransitionLayers(trState.transition, u, trState.reversed);
         this.ctx.clearRect(0, 0, w, h);
@@ -477,6 +505,6 @@ export class AvaPlayerEngine {
       }
     }
 
-    renderAvaFrame(this.ctx, this.activePose, activeAssets, frameValues);
+    renderAvaFrame(this.ctx, this.activePose, activeAssets, frameValues, this.currentOverlay);
   }
 }

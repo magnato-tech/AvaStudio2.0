@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Plus,
   RotateCcw,
@@ -9,23 +11,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { BasePose, BlendshapeKey, TargetExpressionDef } from '../types/studio';
+import { BasePose, TargetExpressionDef } from '../types/studio';
 import { LoadedPoseAssets } from '../engine/sheetSlicer';
 import {
-  DEFAULT_POSE_POSTURE,
   DEFAULT_REFERENCE_IMAGE,
   DEFAULT_TARGET_SHEET,
 } from '../engine/defaultProject';
-import { renderAvaFrame } from '../engine/avaRenderer';
-import {
-  applyUniversalBaselineToPose,
-  createRawZeroBaseline,
-  formatTenthsSeconds,
-  getCustomizedBaseGroups,
-  getPoseNeutralBaseline,
-} from '../engine/emotionEngine';
+import { formatTenthsSeconds } from '../engine/emotionEngine';
 import { compressImageFileToWebP } from '../engine/imageCompress';
-import { clamp } from '../engine/mathMesh';
 
 interface ReferenceWorkspaceProps {
   characterName: string;
@@ -70,7 +63,7 @@ export function ReferenceWorkspace({
   const [selectedExpId, setSelectedExpId] = useState<string>(pose.happyMouthTargetId || 'exp_happy');
   const [alignBlend, setAlignBlend] = useState<number>(0);
   const [showAlignTools, setShowAlignTools] = useState<boolean>(false);
-  const [previewMode, setPreviewMode] = useState<'universal' | 'raw'>('universal');
+  const [legacySheetOpen, setLegacySheetOpen] = useState<boolean>(false);
   const alignCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const refInputRef = useRef<HTMLInputElement | null>(null);
   const sheetInputRef = useRef<HTMLInputElement | null>(null);
@@ -79,10 +72,7 @@ export function ReferenceWorkspace({
   const selectedExp: TargetExpressionDef | undefined =
     pose.targetExpressions.find((e) => e.id === selectedExpId) ?? pose.targetExpressions[0];
 
-  const neutralBaseline = useMemo(() => getPoseNeutralBaseline(pose), [pose]);
-  const customizedGroups = useMemo(() => getCustomizedBaseGroups(pose), [pose]);
-
-  // Render live alignment check (Universal Base Position or Raw Original blended with aligned selected target cell)
+  // Render raw base image (0 %) with optional 3x3 target comparison when legacy sheet section is expanded
   useEffect(() => {
     const canvas = alignCanvasRef.current;
     if (!canvas || !assets) return;
@@ -96,22 +86,9 @@ export function ReferenceWorkspace({
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
 
-    if (previewMode === 'universal') {
-      const off = document.createElement('canvas');
-      off.width = assets.width;
-      off.height = assets.height;
-      const offCtx = off.getContext('2d');
-      if (offCtx) {
-        renderAvaFrame(offCtx, pose, assets, neutralBaseline);
-        ctx.drawImage(off, 0, 0, size, size);
-      } else {
-        ctx.drawImage(assets.referenceCanvas, 0, 0, size, size);
-      }
-    } else {
-      ctx.drawImage(assets.referenceCanvas, 0, 0, size, size);
-    }
+    ctx.drawImage(assets.referenceCanvas, 0, 0, size, size);
 
-    const targetCanvas = assets.alignedTargets.get(selectedExpId);
+    const targetCanvas = legacySheetOpen ? assets.alignedTargets.get(selectedExpId) : undefined;
     if (targetCanvas && alignBlend > 0.005) {
       ctx.save();
       ctx.globalAlpha = alignBlend;
@@ -121,7 +98,7 @@ export function ReferenceWorkspace({
 
     // Subtle crosshair on face midline & eye line
     ctx.save();
-    ctx.strokeStyle = 'rgba(229, 154, 60, 0.45)';
+    ctx.strokeStyle = 'rgba(229, 154, 60, 0.38)';
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     const mx = pose.symmetryAxisX * size;
@@ -137,9 +114,7 @@ export function ReferenceWorkspace({
     ctx.restore();
   }, [
     assets,
-    pose,
-    neutralBaseline,
-    previewMode,
+    legacySheetOpen,
     selectedExpId,
     alignBlend,
     pose.symmetryAxisX,
@@ -227,39 +202,10 @@ export function ReferenceWorkspace({
     onNotify('Tilbakestilt til Nøytral/rolig grunnposisjon og vedlagte målbilder.');
   };
 
-  const eyelidRestingBaseline =
-    ((neutralBaseline.eyeSquintLeft ?? 0) + (neutralBaseline.eyeSquintRight ?? 0)) * 0.5;
-  const browDownBaseline =
-    ((neutralBaseline.browDownLeft ?? 0) + (neutralBaseline.browDownRight ?? 0)) * 0.5;
-  const gazeYBaseline =
-    (neutralBaseline.eyeLookDownLeft ?? 0) - (neutralBaseline.eyeLookUpLeft ?? 0);
-  const smileBaseline =
-    ((neutralBaseline.mouthSmileLeft ?? 0) + (neutralBaseline.mouthSmileRight ?? 0)) * 0.5;
-  const jawBaseline = neutralBaseline.jawOpen ?? 0;
-
-  const updateUniversalBaselinePatch = (
-    patch: Partial<Record<BlendshapeKey, number>>,
-    recordHistory = false
-  ) => {
-    onUpdatePose((prev) => {
-      const cur = getPoseNeutralBaseline(prev);
-      const next = { ...cur };
-      for (const [k, val] of Object.entries(patch)) {
-        if (typeof val === 'number') {
-          next[k as BlendshapeKey] = clamp(val, 0, 1);
-        }
-      }
-      return applyUniversalBaselineToPose(prev, next);
-    }, recordHistory);
-    if (previewMode !== 'universal') {
-      setPreviewMode('universal');
-    }
-  };
-
-  const handleResetToRawOriginal = () => {
-    onUpdatePose((prev) => applyUniversalBaselineToPose(prev, createRawZeroBaseline()), true);
-    onNotify('Tilbakestilt universell grunnposisjon til rå originalillustrasjon (0 %).');
-  };
+  const activeExprCount = pose.emotionExpressions?.length ?? 0;
+  const activeTargetImageCount = (pose.emotionExpressions ?? []).filter((e) =>
+    Boolean(e.targetImage?.imageId)
+  ).length;
 
   const roleLabels = (id: string): string[] => {
     const roles: string[] = [];
@@ -304,6 +250,9 @@ export function ReferenceWorkspace({
               const isSelected = p.id === pose.id;
               const isDefault = p.id === defaultPoseId;
               const exprCount = p.emotionExpressions?.length ?? 0;
+              const targetCount = (p.emotionExpressions ?? []).filter((e) =>
+                Boolean(e.targetImage?.imageId)
+              ).length;
               return (
                 <div
                   key={p.id}
@@ -330,10 +279,10 @@ export function ReferenceWorkspace({
                         </span>
                       </div>
                       <div className="text-[11px] text-[#8E97A8] font-mono tabular-nums truncate">
-                        {isDefault ? 'Standard · ' : ''}
-                        {p.rig.elements?.length ?? 0} lag · {exprCount} uttrykk
+                        {exprCount} uttrykk · {targetCount} med målbilde
                       </div>
                       <div className="text-[11px] text-[#8E97A8] font-mono tabular-nums">
+                        {isDefault ? 'Standard · ' : ''}
                         Overgang: {formatTenthsSeconds(p.defaultTransitionTenths ?? 4)}
                       </div>
                     </div>
@@ -386,31 +335,32 @@ export function ReferenceWorkspace({
           </div>
         </section>
 
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-          {/* Left Column (5 cols): Active Pose reference, identity, and universal base position */}
-          <section className="lg:col-span-5 space-y-6">
-            <div className="flex items-baseline justify-between gap-4 border-b border-white/[0.08] pb-3">
-              <div>
-                <h1 className="text-[18px] font-semibold text-[#F1F4F8]">
-                  {pose.label}
-                </h1>
-                <p className="text-[12.5px] text-[#8E97A8] mt-0.5">
-                  {assets ? `${assets.width} × ${assets.height} px` : 'Laster bilde'} · {pose.description}
-                </p>
-              </div>
-              {pose.id === 'pose_a_contact' && (
-                <button
-                  type="button"
-                  onClick={handleResetDefaultImages}
-                  className="inline-flex items-center gap-1.5 text-[12px] text-[#8E97A8] hover:text-[#F1F4F8] transition-colors whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-                  Standardbilder
-                </button>
-              )}
-            </div>
+        {/* Active Pose Header */}
+        <div className="flex items-baseline justify-between gap-4 border-b border-white/[0.08] pb-3">
+          <div>
+            <h1 className="text-[18px] font-semibold text-[#F1F4F8]">
+              {pose.label}
+            </h1>
+            <p className="text-[12.5px] text-[#8E97A8] mt-0.5">
+              {assets ? `${assets.width} × ${assets.height} px` : 'Laster bilde'} · {pose.description}
+            </p>
+          </div>
+          {pose.id === 'pose_a_contact' && (
+            <button
+              type="button"
+              onClick={handleResetDefaultImages}
+              className="inline-flex items-center gap-1.5 text-[12px] text-[#8E97A8] hover:text-[#F1F4F8] transition-colors whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+              Standardbilder
+            </button>
+          )}
+        </div>
 
-          {/* Pose A Portrait Preview & Drop Zone */}
+        {/* Side-by-side: Active Pose Preview (Left) + Pose Details (Right) */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          {/* Left Column (5 cols, sticky): Active Pose Portrait Preview & Drop Zone */}
+          <section className="lg:col-span-5 lg:sticky lg:top-6 space-y-4">
           <div
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
@@ -420,60 +370,18 @@ export function ReferenceWorkspace({
             }}
             className="bg-[#12151C] border border-white/[0.08] rounded-lg p-4 space-y-4"
           >
-            {/* Preview mode toggle: Universell grunnposisjon vs Originalillustrasjon (rå) */}
-            <div className="flex items-center justify-between gap-2">
-              <div className="grid grid-cols-2 p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md flex-1">
-                <button
-                  type="button"
-                  onClick={() => setPreviewMode('universal')}
-                  className={`py-1.5 px-2.5 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
-                    previewMode === 'universal'
-                      ? 'bg-[#E59A3C] text-[#0B0D11]'
-                      : 'text-[#8E97A8] hover:text-[#F1F4F8]'
-                  }`}
-                >
-                  Universell grunnposisjon
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPreviewMode('raw')}
-                  className={`py-1.5 px-2.5 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
-                    previewMode === 'raw'
-                      ? 'bg-[#191D26] text-[#F1F4F8]'
-                      : 'text-[#8E97A8] hover:text-[#F1F4F8]'
-                  }`}
-                >
-                  Originalillustrasjon (rå)
-                </button>
-              </div>
+            <div className="flex items-center justify-between text-[12px]">
+              <span className="font-medium text-[#F1F4F8]">Grunnbilde (0 % · Start)</span>
+              <span className="font-mono tabular-nums text-[11px] text-[#8E97A8]">
+                {assets ? `${assets.width} × ${assets.height} px` : 'Laster…'}
+              </span>
             </div>
 
             <div className="relative aspect-square w-full max-w-[440px] mx-auto bg-[#0B0D11] rounded-md overflow-hidden border border-white/[0.06]">
               <canvas
                 ref={alignCanvasRef}
                 className="w-full h-full object-contain block"
-                aria-label="Sammenligning mellom Pose A grunnposisjon og valgt målbilde"
-              />
-            </div>
-
-            <div className="space-y-3">
-              <div className="flex items-center justify-between text-[12px]">
-                <span className="text-[#8E97A8]">
-                  Sammenlign mot «{selectedExp?.label ?? 'Mål'}»
-                </span>
-                <span className="font-mono tabular-nums text-[#F1F4F8]">
-                  {Math.round(alignBlend * 100)} %
-                </span>
-              </div>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={alignBlend}
-                onChange={(e) => setAlignBlend(parseFloat(e.target.value))}
-                className="studio-slider w-full"
-                aria-label="Sammenligningsblanding mellom grunnposisjon og målbilde"
+                aria-label="Grunnbilde (0 %) for valgt grunnposisjon"
               />
             </div>
 
@@ -495,29 +403,176 @@ export function ReferenceWorkspace({
                 className="inline-flex items-center gap-2 px-3.5 py-2 text-[12.5px] font-medium bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-white/[0.08] rounded-md transition-colors whitespace-nowrap"
               >
                 <Upload className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
-                Last opp eget Pose A-bilde
+                Last opp eget bilde
               </button>
+              <span className="text-[11.5px] text-[#8E97A8]">
+                Dra og slipp bilde på forhåndsvisningen for å bytte
+              </span>
+            </div>
+          </div>
+          </section>
 
-              <button
-                type="button"
-                onClick={() => setShowAlignTools((v) => !v)}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 text-[12.5px] font-medium rounded-md border transition-colors whitespace-nowrap ${
-                  showAlignTools
-                    ? 'bg-[#E59A3C]/15 text-[#E59A3C] border-[#E59A3C]/40'
-                    : 'bg-transparent text-[#8E97A8] hover:text-[#F1F4F8] border-white/[0.08]'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
-                3×3-registrering
-              </button>
+          {/* Right Column (7 cols): Character Name, Pose Name, Default Transition Time */}
+          <section className="lg:col-span-7">
+          <div className="bg-[#12151C] border border-white/[0.08] rounded-lg p-5 space-y-5">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[#F1F4F8]">
+                Poseinnstillinger
+              </h2>
+              <p className="text-[11.5px] text-[#8E97A8] mt-0.5">
+                Grunnposisjonen er bildet slik det er mappet i ArtMesh-editoren (0 %) · {activeExprCount} uttrykk · {activeTargetImageCount} med målbilde
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <label className="space-y-1.5">
+                <span className="block text-[12px] text-[#8E97A8]">Karakternavn</span>
+                <input
+                  type="text"
+                  value={characterName}
+                  onChange={(e) => onChangeCharacterName(e.target.value)}
+                  className="w-full px-3 py-2 text-[13px] bg-[#0B0D11] border border-white/[0.1] rounded-md text-[#F1F4F8] focus:outline-none focus:border-[#E59A3C]"
+                />
+              </label>
+              <label className="space-y-1.5">
+                <span className="block text-[12px] text-[#8E97A8]">Grunnposisjon</span>
+                <input
+                  type="text"
+                  value={pose.label}
+                  onChange={(e) =>
+                    onUpdatePose((p) => ({ ...p, label: e.target.value }), false)
+                  }
+                  className="w-full px-3 py-2 text-[13px] bg-[#0B0D11] border border-white/[0.1] rounded-md text-[#F1F4F8] focus:outline-none focus:border-[#E59A3C]"
+                />
+              </label>
+            </div>
+
+            <div className="pt-3 border-t border-white/[0.08] space-y-3.5">
+              <label className="block space-y-1">
+                <span className="flex justify-between text-[12px]">
+                  <span className="text-[#8E97A8]">Standard overgangstid til denne posen</span>
+                  <span className="font-mono tabular-nums text-[#F1F4F8]">
+                    {formatTenthsSeconds(pose.defaultTransitionTenths ?? 4)}
+                  </span>
+                </span>
+                <input
+                  type="range"
+                  min={1}
+                  max={30}
+                  step={1}
+                  value={pose.defaultTransitionTenths ?? 4}
+                  onChange={(e) =>
+                    onUpdatePose(
+                      (p) => ({
+                        ...p,
+                        defaultTransitionTenths: parseInt(e.target.value, 10),
+                      }),
+                      false
+                    )
+                  }
+                  className="studio-slider w-full"
+                />
+              </label>
+
+              <p className="text-[12px] text-[#8E97A8] leading-relaxed">
+                Opplasting av målbilder per uttrykk, makro-spaker og ArtMesh-finjustering gjøres under <span className="text-[#F1F4F8] font-medium">Mikromimikk</span> og <span className="text-[#F1F4F8] font-medium">ArtMesh-editor → Uttrykk (mål)</span>.
+              </p>
+            </div>
+          </div>
+          </section>
+        </div>
+
+        {/* Collapsed Advanced Section: Legacy 3x3 Target Sheet */}
+        <section className="bg-[#12151C] border border-white/[0.08] rounded-lg overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setLegacySheetOpen((v) => !v)}
+            className="w-full px-5 py-3.5 flex items-center justify-between gap-4 text-left hover:bg-white/[0.02] transition-colors"
+            aria-expanded={legacySheetOpen}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              {legacySheetOpen ? (
+                <ChevronDown className="w-4 h-4 text-[#E59A3C] shrink-0" aria-hidden="true" />
+              ) : (
+                <ChevronRight className="w-4 h-4 text-[#8E97A8] shrink-0" aria-hidden="true" />
+              )}
+              <div>
+                <h2 className="text-[14px] font-semibold text-[#F1F4F8]">
+                  Avansert: eldre 3×3-målbildeark
+                </h2>
+                <p className="text-[11.5px] text-[#8E97A8]">
+                  Brukes fortsatt av Sofie til disokklusjon (lukkede øyelokk) og teksturroller
+                </p>
+              </div>
+            </div>
+            <span className="text-[11.5px] text-[#8E97A8] shrink-0">
+              {legacySheetOpen ? 'Skjul' : 'Vis'}
+            </span>
+          </button>
+
+          {legacySheetOpen && (
+          <div className="px-5 pb-5 pt-2 border-t border-white/[0.08] space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-3 flex-1 min-w-[240px]">
+                <span className="text-[12px] text-[#8E97A8] whitespace-nowrap">
+                  Sammenlign i forhåndsvisning («{selectedExp?.label ?? 'Mål'}»):
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={alignBlend}
+                  onChange={(e) => setAlignBlend(parseFloat(e.target.value))}
+                  className="studio-slider w-40"
+                  aria-label="Sammenligningsblanding mellom grunnposisjon og 3x3-målbilde"
+                />
+                <span className="font-mono tabular-nums text-[12px] text-[#F1F4F8] w-10">
+                  {Math.round(alignBlend * 100)} %
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAlignTools((v) => !v)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-[12px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                    showAlignTools
+                      ? 'bg-[#E59A3C]/15 text-[#E59A3C] border-[#E59A3C]/40'
+                      : 'bg-transparent text-[#8E97A8] hover:text-[#F1F4F8] border-white/[0.08]'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                  3×3-registrering
+                </button>
+                <input
+                  ref={sheetInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleUploadSheet(f);
+                    e.target.value = '';
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => sheetInputRef.current?.click()}
+                  className="inline-flex items-center gap-2 px-3.5 py-1.5 text-[12px] font-medium bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-white/[0.08] rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Upload className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
+                  Last opp eget 3×3-ark
+                </button>
+              </div>
             </div>
 
             {showAlignTools && (
-              <div className="pt-3 border-t border-white/[0.08] space-y-3">
+              <div className="p-3.5 rounded-md bg-[#0B0D11] border border-white/[0.08] space-y-3">
                 <p className="text-[12px] text-[#8E97A8]">
-                  Finjuster skala og forskyvning slik at 3×3-målbildene ligger pikselpresist over Pose A.
+                  Finjuster skala og forskyvning slik at 3×3-målbildene ligger pikselpresist over grunnbildet.
                 </p>
-                <div className="grid grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                   <label className="space-y-1">
                     <span className="flex justify-between text-[11.5px] text-[#8E97A8]">
                       <span>Skala</span>
@@ -596,335 +651,10 @@ export function ReferenceWorkspace({
                 </div>
               </div>
             )}
-          </div>
 
-          {/* Universal Base Position & Per-Element Calibration */}
-          <div className="bg-[#12151C] border border-white/[0.08] rounded-lg p-5 space-y-5">
-            <div className="flex items-baseline justify-between gap-3">
-              <div>
-                <h2 className="text-[14px] font-semibold text-[#F1F4F8]">
-                  Universell grunnposisjon og elementjustering
-                </h2>
-                <p className="text-[11.5px] text-[#8E97A8] mt-0.5">
-                  {customizedGroups.length > 0
-                    ? `Aktiv i hele løsningen · Tilpasset: ${customizedGroups.join(' · ')}`
-                    : 'Rå originalillustrasjon (0 %)'}
-                </p>
-              </div>
-              {customizedGroups.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleResetToRawOriginal}
-                  className="inline-flex items-center gap-1 text-[11.5px] text-[#8E97A8] hover:text-[#F1F4F8] transition-colors whitespace-nowrap shrink-0"
-                >
-                  <RotateCcw className="w-3 h-3" aria-hidden="true" />
-                  Rå original (0 %)
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 gap-4">
-              <label className="space-y-1.5">
-                <span className="block text-[12px] text-[#8E97A8]">Karakternavn</span>
-                <input
-                  type="text"
-                  value={characterName}
-                  onChange={(e) => onChangeCharacterName(e.target.value)}
-                  className="w-full px-3 py-2 text-[13px] bg-[#0B0D11] border border-white/[0.1] rounded-md text-[#F1F4F8] focus:outline-none focus:border-[#E59A3C]"
-                />
-              </label>
-              <label className="space-y-1.5">
-                <span className="block text-[12px] text-[#8E97A8]">Grunnposisjon</span>
-                <input
-                  type="text"
-                  value={pose.label}
-                  onChange={(e) =>
-                    onUpdatePose((p) => ({ ...p, label: e.target.value }), false)
-                  }
-                  className="w-full px-3 py-2 text-[13px] bg-[#0B0D11] border border-white/[0.1] rounded-md text-[#F1F4F8] focus:outline-none focus:border-[#E59A3C]"
-                />
-              </label>
-            </div>
-
-            <div className="pt-3 border-t border-white/[0.08] space-y-3.5">
-              <p className="text-[12px] text-[#8E97A8] leading-relaxed">
-                Juster hvileposisjonen for øyelokk, bryn, blikk og munn. Innstillingen gjelder universelt i Referanse, ArtMesh-editoren og Mikromimikk, mens «Overrasket» fortsatt kan åpne øynene mer.
-              </p>
-
-              {/* Resting Eyelids Lowering */}
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#F1F4F8] font-medium">
-                    Øyelokk i grunnposisjon (senk øvre lokk)
-                  </span>
-                  <span className="font-mono tabular-nums text-[#E59A3C]">
-                    {Math.round(eyelidRestingBaseline * 100)} %
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={0.8}
-                  step={0.01}
-                  value={eyelidRestingBaseline}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      eyeSquintLeft: v,
-                      eyeSquintRight: v,
-                    });
-                  }}
-                  className="studio-slider w-full"
-                  aria-label="Øyelokk i grunnposisjon"
-                />
-              </label>
-
-              {/* Resting Eyebrows Lowering */}
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Øyebryn i grunnposisjon (senk bryn)</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {Math.round(browDownBaseline * 100)} %
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={0.75}
-                  step={0.01}
-                  value={browDownBaseline}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      browDownLeft: v,
-                      browDownRight: v,
-                    });
-                  }}
-                  className="studio-slider w-full"
-                  aria-label="Øyebryn i grunnposisjon"
-                />
-              </label>
-
-              {/* Resting Vertical Gaze */}
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Blikkretning Y i grunnposisjon (opp / ned)</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {gazeYBaseline > 0.005 ? '+' : ''}
-                    {Math.round(gazeYBaseline * 100)} %
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={-0.5}
-                  max={0.5}
-                  step={0.01}
-                  value={gazeYBaseline}
-                  onChange={(e) => {
-                    const gy = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      eyeLookDownLeft: clamp(gy, 0, 1),
-                      eyeLookDownRight: clamp(gy, 0, 1),
-                      eyeLookUpLeft: clamp(-gy, 0, 1),
-                      eyeLookUpRight: clamp(-gy, 0, 1),
-                    });
-                  }}
-                  className="studio-slider w-full"
-                  aria-label="Vertikal blikkretning i grunnposisjon"
-                />
-              </label>
-
-              {/* Resting Smile Baseline */}
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Munn / smil i grunnposisjon</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {Math.round(smileBaseline * 100)} %
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={smileBaseline}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      mouthSmileLeft: v,
-                      mouthSmileRight: v,
-                    });
-                  }}
-                  className="studio-slider w-full"
-                />
-              </label>
-
-              {/* Resting Jaw Open Baseline */}
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Kjeveåpning i grunnposisjon</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {Math.round(jawBaseline * 100)} %
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.02}
-                  value={jawBaseline}
-                  onChange={(e) =>
-                    updateUniversalBaselinePatch({ jawOpen: parseFloat(e.target.value) })
-                  }
-                  className="studio-slider w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Hodevinkel (finjustering)</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {(pose.posture?.headTiltDeg ?? 0) > 0 ? '+' : ''}
-                    {(pose.posture?.headTiltDeg ?? 0).toFixed(1)}°
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={-8}
-                  max={8}
-                  step={0.5}
-                  value={pose.posture?.headTiltDeg ?? 0}
-                  onChange={(e) => {
-                    const deg = parseFloat(e.target.value);
-                    onUpdatePose(
-                      (p) => ({
-                        ...p,
-                        posture: { ...(p.posture ?? DEFAULT_POSE_POSTURE), headTiltDeg: deg },
-                      }),
-                      false
-                    );
-                  }}
-                  className="studio-slider w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Skulderlinje (metadata / helning)</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {(pose.posture?.shoulderTiltDeg ?? 0) > 0 ? '+' : ''}
-                    {(pose.posture?.shoulderTiltDeg ?? 0).toFixed(1)}°
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={-6}
-                  max={6}
-                  step={0.5}
-                  value={pose.posture?.shoulderTiltDeg ?? 0}
-                  onChange={(e) => {
-                    const deg = parseFloat(e.target.value);
-                    onUpdatePose(
-                      (p) => ({
-                        ...p,
-                        posture: { ...(p.posture ?? DEFAULT_POSE_POSTURE), shoulderTiltDeg: deg },
-                      }),
-                      false
-                    );
-                  }}
-                  className="studio-slider w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Standard overgangstid til denne posen</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {formatTenthsSeconds(pose.defaultTransitionTenths ?? 4)}
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={1}
-                  max={30}
-                  step={1}
-                  value={pose.defaultTransitionTenths ?? 4}
-                  onChange={(e) =>
-                    onUpdatePose(
-                      (p) => ({
-                        ...p,
-                        defaultTransitionTenths: parseInt(e.target.value, 10),
-                      }),
-                      false
-                    )
-                  }
-                  className="studio-slider w-full"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="flex justify-between text-[12px]">
-                  <span className="text-[#8E97A8]">Ansiktets symmetriakse (X)</span>
-                  <span className="font-mono tabular-nums text-[#F1F4F8]">
-                    {pose.symmetryAxisX.toFixed(3)}
-                  </span>
-                </span>
-                <input
-                  type="range"
-                  min={0.42}
-                  max={0.62}
-                  step={0.002}
-                  value={pose.symmetryAxisX}
-                  onChange={(e) =>
-                    onUpdatePose(
-                      (p) => ({ ...p, symmetryAxisX: parseFloat(e.target.value) }),
-                      false
-                    )
-                  }
-                  className="studio-slider w-full"
-                />
-              </label>
-            </div>
-          </div>
-        </section>
-
-        {/* Right Column (7 cols): 3x3 Target Expression Library */}
-        <section className="lg:col-span-7 space-y-6">
-          <div className="flex flex-wrap items-baseline justify-between gap-4 border-b border-white/[0.08] pb-3">
-            <div>
-              <h2 className="text-[18px] font-semibold text-[#F1F4F8]">
-                Målbildebibliotek (3×3-ark for Pose A)
-              </h2>
-              <p className="text-[12.5px] text-[#8E97A8] mt-0.5">
-                9 oppskårne og registrerte målbilder · Brukes som kunstneriske mål og disokklusjonsteksturer
-              </p>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <input
-                ref={sheetInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) handleUploadSheet(f);
-                  e.target.value = '';
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => sheetInputRef.current?.click()}
-                className="inline-flex items-center gap-2 px-3.5 py-1.5 text-[12.5px] font-medium bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-white/[0.08] rounded-md transition-colors whitespace-nowrap"
-              >
-                <Upload className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
-                Last opp eget 3×3-ark
-              </button>
-            </div>
-          </div>
-
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* 3x3 Grid of sliced expressions */}
-          <div className="grid grid-cols-3 gap-4">
+          <div className="lg:col-span-7 grid grid-cols-3 gap-3.5">
             {pose.targetExpressions.map((exp) => {
               const previewUrl = assets?.rawTargetPreviews.get(exp.id);
               const isSelected = selectedExp?.id === exp.id;
@@ -975,7 +705,7 @@ export function ReferenceWorkspace({
 
           {/* Role Assignment Bar for Selected Target */}
           {selectedExp && (
-            <div className="bg-[#12151C] border border-white/[0.08] rounded-lg p-5 space-y-4">
+            <div className="lg:col-span-5 bg-[#12151C] border border-white/[0.08] rounded-lg p-5 space-y-4">
               <div className="flex flex-wrap items-start justify-between gap-4">
                 <div>
                   <h3 className="text-[14.5px] font-semibold text-[#F1F4F8]">
@@ -1068,8 +798,10 @@ export function ReferenceWorkspace({
               </div>
             </div>
           )}
+          </div>
+          </div>
+          )}
         </section>
-      </div>
       </div>
     </div>
   );

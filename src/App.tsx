@@ -14,6 +14,7 @@ import {
 } from './engine/defaultProject';
 import {
   createDefaultLucasProject,
+  createLucasPoses,
   createNewCharacterProject,
 } from './engine/lucasPresets';
 import { triangulateElementContour } from './engine/elementMesh';
@@ -34,6 +35,7 @@ import {
   saveLocalFirebaseConfig,
   saveProjectToFirestore,
 } from './storage/firestoreDb';
+import { exportExpressionImagesForProject } from './storage/expressionImageStore';
 import { validateMeshTopology } from './engine/mathMesh';
 import { TopBar } from './components/TopBar';
 import { ReferenceWorkspace } from './components/ReferenceWorkspace';
@@ -138,6 +140,69 @@ function syncStaticElementsAcrossProject(proj: CharacterProject): {
   };
 }
 
+/**
+ * Migrates stored Sofie or Lucas projects cleanly to the active SCHEMA_VERSION without losing user edits/custom poses.
+ */
+function migrateCharacterProject(ch: CharacterProject): {
+  project: CharacterProject;
+  changed: boolean;
+} {
+  if (ch.id === 'ava-character-01') {
+    if (
+      ch.schemaVersion === SCHEMA_VERSION ||
+      ch.schemaVersion === '2.7.3' ||
+      ch.schemaVersion === '2.7.2' ||
+      ch.schemaVersion === '2.7.1' ||
+      ch.schemaVersion === '2.7.0' ||
+      ch.schemaVersion === '2.6.0' ||
+      ch.schemaVersion === '2.5.0' ||
+      ch.schemaVersion === '2.4.0' ||
+      ch.schemaVersion === '2.3.0'
+    ) {
+      const upgraded = ensureMultiPoseProject(ch);
+      const renamed = upgraded.name === 'Ava' ? { ...upgraded, name: 'Sofie' } : upgraded;
+      const { project: synced, changed } = syncStaticElementsAcrossProject(renamed);
+      return {
+        project: synced,
+        changed: changed || ch.schemaVersion !== SCHEMA_VERSION || ch.name === 'Ava',
+      };
+    }
+    return { project: createDefaultProject(), changed: true };
+  }
+
+  if (ch.id === 'lucas-character-01' && ch.schemaVersion !== SCHEMA_VERSION) {
+    if (ch.schemaVersion === '2.7.3') {
+      return {
+        project: {
+          ...ch,
+          schemaVersion: SCHEMA_VERSION,
+          updatedAt: new Date().toISOString(),
+        },
+        changed: true,
+      };
+    }
+    const freshPoses = createLucasPoses();
+    const freshById = new Map(freshPoses.map((p) => [p.id, p]));
+    const updatedPoses = ch.poses.map((p) => freshById.get(p.id) ?? p);
+    for (const fp of freshPoses) {
+      if (!updatedPoses.some((p) => p.id === fp.id)) {
+        updatedPoses.push(fp);
+      }
+    }
+    return {
+      project: {
+        ...ch,
+        schemaVersion: SCHEMA_VERSION,
+        updatedAt: new Date().toISOString(),
+        poses: updatedPoses,
+      },
+      changed: true,
+    };
+  }
+
+  return { project: ch, changed: false };
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('reference');
   const [characters, setCharacters] = useState<CharacterProject[]>(() => [
@@ -145,6 +210,8 @@ export default function App() {
     createDefaultLucasProject(),
   ]);
   const [activeCharacterId, setActiveCharacterId] = useState<string>('ava-character-01');
+  const activeCharacterIdRef = useRef<string>(activeCharacterId);
+  activeCharacterIdRef.current = activeCharacterId;
   const [hydrated, setHydrated] = useState(false);
 
   const project = useMemo(
@@ -152,21 +219,25 @@ export default function App() {
     [characters, activeCharacterId]
   );
 
-  // Drop-in active-character updater so all existing handlers operate cleanly on the active character
+  // Drop-in active-character updater kept permanently stable via ref so memoized handlers never hit a stale closure
   const setProject = useCallback(
     (updater: CharacterProject | ((prev: CharacterProject) => CharacterProject)) => {
+      const targetId = activeCharacterIdRef.current;
       setCharacters((prevChars) =>
         prevChars.map((ch) => {
-          if (ch.id !== activeCharacterId) return ch;
+          if (ch.id !== targetId) return ch;
           return typeof updater === 'function' ? updater(ch) : updater;
         })
       );
     },
-    [activeCharacterId]
+    []
   );
 
   const [past, setPast] = useState<BasePose[]>([]);
   const [future, setFuture] = useState<BasePose[]>([]);
+  const [expressionMeshRequest, setExpressionMeshRequest] = useState<
+    { expressionId: string; nonce: number } | undefined
+  >(undefined);
 
   const [assets, setAssets] = useState<LoadedPoseAssets | null>(null);
   const [assetError, setAssetError] = useState<string | null>(null);
@@ -215,25 +286,9 @@ export default function App() {
       if (!cancelled && savedWs && savedWs.characters.length > 0) {
         let needsSave = false;
         nextChars = savedWs.characters.map((ch) => {
-          if (ch.id === 'ava-character-01') {
-            if (
-              ch.schemaVersion === SCHEMA_VERSION ||
-              ch.schemaVersion === '2.5.0' ||
-              ch.schemaVersion === '2.4.0' ||
-              ch.schemaVersion === '2.3.0'
-            ) {
-              const upgraded = ensureMultiPoseProject(ch);
-              const renamed = upgraded.name === 'Ava' ? { ...upgraded, name: 'Sofie' } : upgraded;
-              const { project: synced, changed } = syncStaticElementsAcrossProject(renamed);
-              if (changed || ch.schemaVersion !== SCHEMA_VERSION || ch.name === 'Ava') {
-                needsSave = true;
-              }
-              return synced;
-            }
-            needsSave = true;
-            return createDefaultProject();
-          }
-          return ch;
+          const res = migrateCharacterProject(ch);
+          if (res.changed) needsSave = true;
+          return res.project;
         });
 
         // Ensure Lucas is available alongside Sofie
@@ -247,6 +302,7 @@ export default function App() {
           : nextChars[0].id;
 
         skipNextCloudSaveRef.current = true;
+        activeCharacterIdRef.current = nextActiveCharId;
         setCharacters(nextChars);
         setActiveCharacterId(nextActiveCharId);
         if (needsSave) {
@@ -279,14 +335,16 @@ export default function App() {
             Array.isArray(cloudProj.poses) &&
             cloudProj.poses.length > 0 &&
             (cloudProj.schemaVersion === SCHEMA_VERSION ||
+              cloudProj.schemaVersion === '2.7.3' ||
+              cloudProj.schemaVersion === '2.7.2' ||
+              cloudProj.schemaVersion === '2.7.1' ||
+              cloudProj.schemaVersion === '2.7.0' ||
+              cloudProj.schemaVersion === '2.6.0' ||
               cloudProj.schemaVersion === '2.5.0' ||
               cloudProj.schemaVersion === '2.4.0' ||
               cloudProj.schemaVersion === '2.3.0')
           ) {
-            const migratedCloud =
-              cloudProj.id === 'ava-character-01'
-                ? syncStaticElementsAcrossProject(ensureMultiPoseProject(cloudProj)).project
-                : cloudProj;
+            const migratedCloud = migrateCharacterProject(cloudProj).project;
             const cloudIsNewer =
               (migratedCloud.updatedAt || '') > (activeLocal.updatedAt || '');
 
@@ -441,6 +499,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false;
     setAssetError(null);
+    setAssets((prev) => (prev && prev.sourceUrl === activePose.referenceImageUrl ? prev : null));
     loadPoseAssets(activePose)
       .then((loaded) => {
         if (!cancelled) setAssets(loaded);
@@ -526,20 +585,47 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleUndo, handleRedo]);
 
-  const handleExportPackage = useCallback(() => {
-    const payload = JSON.stringify(project, null, 2);
-    const blob = new Blob([payload], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const safeName = (project.name || 'ava').toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
-    a.href = url;
-    a.download = `${safeName}-ava-studio-v${project.schemaVersion}.json`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-    notify(`Eksporterte validert karakterpakke (${a.download}).`);
-  }, [project, notify]);
+  const handleExportPackage = useCallback(
+    (options?: { includeTargetImages?: boolean }) => {
+      void (async () => {
+        const exportData: CharacterProject & { expressionImages?: Record<string, string> } =
+          options?.includeTargetImages
+            ? {
+                ...project,
+                expressionImages: await exportExpressionImagesForProject(project),
+              }
+            : project;
+        const payload = JSON.stringify(exportData, null, 2);
+        const blob = new Blob([payload], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const safeName = (project.name || 'ava').toLowerCase().replace(/[^a-z0-9-_]+/g, '-');
+        a.href = url;
+        a.download = `${safeName}-ava-studio-v${project.schemaVersion}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        const imgCount = exportData.expressionImages
+          ? Object.keys(exportData.expressionImages).length
+          : 0;
+        notify(
+          imgCount > 0
+            ? `Eksporterte karakterpakke med ${imgCount} målbilder (${a.download}).`
+            : `Eksporterte validert karakterpakke (${a.download}).`
+        );
+      })();
+    },
+    [project, notify]
+  );
+
+  const handleOpenExpressionMesh = useCallback((expressionId: string) => {
+    setExpressionMeshRequest((prev) => ({
+      expressionId,
+      nonce: (prev?.nonce ?? 0) + 1,
+    }));
+    setActiveTab('editor');
+  }, []);
 
   const handleSaveVersion = useCallback(
     (name: string, note: string) => {
@@ -591,6 +677,7 @@ export default function App() {
     setFuture([]);
     const sofie = createDefaultProject();
     const lucas = createDefaultLucasProject();
+    activeCharacterIdRef.current = sofie.id;
     setCharacters([sofie, lucas]);
     setActiveCharacterId(sofie.id);
     notify('Arbeidsområdet er tilbakestilt til standard Sofie og Lucas.');
@@ -599,12 +686,14 @@ export default function App() {
   const handleSelectCharacter = useCallback((characterId: string) => {
     setPast([]);
     setFuture([]);
+    activeCharacterIdRef.current = characterId;
     setActiveCharacterId(characterId);
   }, []);
 
   const handleCreateCharacter = useCallback(() => {
     const nextNum = characters.length + 1;
     const created = createNewCharacterProject(`Karakter ${nextNum}`);
+    activeCharacterIdRef.current = created.id;
     setCharacters((prev) => [...prev, created]);
     setActiveCharacterId(created.id);
     setPast([]);
@@ -944,15 +1033,18 @@ export default function App() {
             onUndo={handleUndo}
             onRedo={handleRedo}
             onUpdatePose={handleUpdatePose}
+            expressionRequest={expressionMeshRequest}
             onNotify={notify}
           />
         )}
 
         {activeTab === 'micromimicry' && (
           <MicromimicryWorkspace
+            projectId={project.id}
             pose={activePose}
             assets={assets}
             onUpdatePose={handleUpdatePose}
+            onOpenExpressionMesh={handleOpenExpressionMesh}
             onNotify={notify}
           />
         )}

@@ -12,6 +12,10 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { BasePose, CharacterProject, PoseTransition, SavedVersion } from '../types/studio';
+import {
+  getExpressionImageFromLocalDb,
+  saveExpressionImageToLocalDb,
+} from './projectDb';
 
 export interface FirebaseStoredConfig {
   apiKey: string;
@@ -43,7 +47,34 @@ export interface FirestoreSyncState {
 const LOCAL_CONFIG_KEY = 'ava_studio_firebase_config_v1';
 const DEFAULT_COLLECTION = 'ava_studio_projects';
 const PUBLISHED_COLLECTION = 'ava_published_characters';
+const EXPRESSION_IMAGES_SUBCOLLECTION = 'expression_images';
 const APP_INSTANCE_NAME = 'ava-studio-firestore';
+
+const syncedExpressionImageKeys = new Set<string>();
+const expressionImageHydrationListeners = new Set<(images: Record<string, string>) => void>();
+
+export function registerExpressionImageHydrationListener(
+  listener: (images: Record<string, string>) => void
+): () => void {
+  expressionImageHydrationListeners.add(listener);
+  return () => {
+    expressionImageHydrationListeners.delete(listener);
+  };
+}
+
+function stripTargetImagesFromPose(pose: BasePose): BasePose {
+  if (!pose.emotionExpressions || pose.emotionExpressions.length === 0) {
+    return pose;
+  }
+  return {
+    ...pose,
+    emotionExpressions: pose.emotionExpressions.map((expr) => {
+      if (!expr.targetImage) return expr;
+      const { targetImage: _ignored, ...rest } = expr;
+      return rest;
+    }),
+  };
+}
 
 export interface PublishedCharacterManifest {
   id: string;
@@ -282,11 +313,30 @@ export async function loadProjectFromFirestore(
 
   const meta = rootSnap.data() as FirestoreProjectMetaDoc;
 
-  const [posesSnap, transitionsSnap, versionsSnap] = await Promise.all([
+  const [posesSnap, transitionsSnap, versionsSnap, exprImagesSnap] = await Promise.all([
     getDocs(collection(db, colName, projectId, 'poses')),
     getDocs(collection(db, colName, projectId, 'transitions')),
     getDocs(collection(db, colName, projectId, 'versions')),
+    getDocs(collection(db, colName, projectId, EXPRESSION_IMAGES_SUBCOLLECTION)).catch(() => null),
   ]);
+
+  if (exprImagesSnap) {
+    const hydrated: Record<string, string> = {};
+    const savePromises: Promise<void>[] = [];
+    exprImagesSnap.forEach((d) => {
+      const data = d.data() as { imageId?: string; dataUrl?: string } | undefined;
+      const id = data?.imageId || d.id;
+      if (id && typeof data?.dataUrl === 'string' && data.dataUrl.length > 0) {
+        hydrated[id] = data.dataUrl;
+        syncedExpressionImageKeys.add(`${projectId}::${id}`);
+        savePromises.push(saveExpressionImageToLocalDb(id, data.dataUrl));
+      }
+    });
+    if (savePromises.length > 0) {
+      await Promise.all(savePromises);
+      expressionImageHydrationListeners.forEach((cb) => cb(hydrated));
+    }
+  }
 
   const poseMap = new Map<string, BasePose>();
   posesSnap.forEach((d) => {
@@ -381,6 +431,42 @@ export async function saveProjectToFirestore(
 
   await batch.commit();
 
+  // Sync any referenced expression target images as separate documents under expression_images/{imageId}
+  try {
+    const referencedImageIds = new Set<string>();
+    for (const pose of project.poses) {
+      for (const expr of pose.emotionExpressions ?? []) {
+        const imgId = expr.targetImage?.imageId;
+        if (imgId) referencedImageIds.add(imgId);
+      }
+    }
+    const uploads: Promise<void>[] = [];
+    for (const imageId of referencedImageIds) {
+      const syncKey = `${projectId}::${imageId}`;
+      if (syncedExpressionImageKeys.has(syncKey)) continue;
+      uploads.push(
+        (async () => {
+          const dataUrl = await getExpressionImageFromLocalDb(imageId);
+          if (!dataUrl) return;
+          await setDoc(
+            doc(db, colName, projectId, EXPRESSION_IMAGES_SUBCOLLECTION, imageId),
+            {
+              imageId,
+              dataUrl,
+              updatedAt: savedAt,
+            }
+          );
+          syncedExpressionImageKeys.add(syncKey);
+        })()
+      );
+    }
+    if (uploads.length > 0) {
+      await Promise.all(uploads);
+    }
+  } catch {
+    // Non-fatal if expression image sync fails; local IndexedDB still has the images
+  }
+
   // Prune any deleted versions in Firestore in the background
   try {
     const existingVersions = await getDocs(collection(db, colName, projectId, 'versions'));
@@ -441,6 +527,56 @@ export async function saveSinglePoseToFirestore(
   await setDoc(doc(db, colName, projectId, 'poses', pose.id), stripUndefined(pose));
 }
 
+export async function saveExpressionImageToFirestore(
+  projectId: string,
+  imageId: string,
+  dataUrl: string,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<void> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config || !projectId || !imageId || !dataUrl) return;
+  const db = await getFirestoreClient(config);
+  const colName = config.collectionName || DEFAULT_COLLECTION;
+  await setDoc(doc(db, colName, projectId, EXPRESSION_IMAGES_SUBCOLLECTION, imageId), {
+    imageId,
+    dataUrl,
+    updatedAt: new Date().toISOString(),
+  });
+  syncedExpressionImageKeys.add(`${projectId}::${imageId}`);
+}
+
+export async function deleteExpressionImageFromFirestore(
+  projectId: string,
+  imageId: string,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<void> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config || !projectId || !imageId) return;
+  const db = await getFirestoreClient(config);
+  const colName = config.collectionName || DEFAULT_COLLECTION;
+  await deleteDoc(doc(db, colName, projectId, EXPRESSION_IMAGES_SUBCOLLECTION, imageId));
+  syncedExpressionImageKeys.delete(`${projectId}::${imageId}`);
+}
+
+export async function loadExpressionImageFromFirestore(
+  projectId: string,
+  imageId: string,
+  overrideConfig?: FirebaseStoredConfig
+): Promise<string | null> {
+  const config = overrideConfig ?? getActiveFirebaseConfig().config;
+  if (!config || !projectId || !imageId) return null;
+  const db = await getFirestoreClient(config);
+  const colName = config.collectionName || DEFAULT_COLLECTION;
+  const snap = await getDoc(doc(db, colName, projectId, EXPRESSION_IMAGES_SUBCOLLECTION, imageId));
+  if (!snap.exists()) return null;
+  const data = snap.data() as { dataUrl?: string } | undefined;
+  if (typeof data?.dataUrl === 'string' && data.dataUrl.length > 0) {
+    syncedExpressionImageKeys.add(`${projectId}::${imageId}`);
+    return data.dataUrl;
+  }
+  return null;
+}
+
 /**
  * Reads ONLY the 1 KB published manifest document for a character (1 Firestore read).
  */
@@ -478,7 +614,7 @@ export async function loadPublishedCharacterFromFirestore(
   const poseMap = new Map<string, BasePose>();
   posesSnap.forEach((d) => {
     const data = d.data() as BasePose;
-    if (data && data.id) poseMap.set(data.id, data);
+    if (data && data.id) poseMap.set(data.id, stripTargetImagesFromPose(data));
   });
 
   const orderedPoses: BasePose[] = [];
@@ -548,7 +684,10 @@ export async function publishCharacterToFirestore(
   batch.set(doc(db, PUBLISHED_COLLECTION, characterId), stripUndefined(manifest));
 
   for (const pose of project.poses) {
-    batch.set(doc(db, PUBLISHED_COLLECTION, characterId, 'poses', pose.id), stripUndefined(pose));
+    batch.set(
+      doc(db, PUBLISHED_COLLECTION, characterId, 'poses', pose.id),
+      stripUndefined(stripTargetImagesFromPose(pose))
+    );
   }
 
   for (const tr of project.transitions ?? []) {

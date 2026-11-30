@@ -34,7 +34,7 @@ export const DEFAULT_TARGET_SHEET = '/assets/aistudio/1.grunnposisjon_mimikk_2ab
 export const DEFAULT_POSE_B_IMAGE = '/assets/poses/pose_b_board.png';
 export const DEFAULT_POSE_C_IMAGE = '/assets/poses/pose_c_thinking.png';
 
-export const SCHEMA_VERSION = '2.6.0';
+export const SCHEMA_VERSION = '2.8.0';
 
 export const DEFAULT_POSE_POSTURE: PosePostureConfig = {
   headTiltDeg: 0,

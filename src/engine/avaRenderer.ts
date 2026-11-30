@@ -3,6 +3,7 @@ import {
   BlendshapeValues,
   CalibrationTargetKind,
   DebugOverlayOptions,
+  ExpressionRenderOverlay,
   EyeKeyformSet,
   EyeRig,
   EyeSelection,
@@ -77,11 +78,17 @@ function computeEyeCurves(
   heavyT: number,
   wideT: number,
   forceKeyformKind?: 'blink' | 'heavyLid',
-  forceT?: number
+  forceT?: number,
+  isSofiePoseA = false,
+  eyeOffsets?: Record<string, Vec2>,
+  eyelidWeight = 0
 ): {
   upperPts: Vec2[];
   creasePts: Vec2[];
   lowerPts: Vec2[];
+  ptMap: Map<string, Vec2>;
+  hasLidOffset: boolean;
+  maxOffsetMag: number;
   lidClosureAmount: number;
   activeSet: EyeKeyformSet;
   activeT: number;
@@ -114,6 +121,20 @@ function computeEyeCurves(
   const ptMap = evaluatePointMap(activeSet.points, activeT, activeSet.useMidKeyform);
   const startMap = evaluatePointMap(activeSet.points, 0, false);
 
+  let maxOffsetMag = 0;
+  if (eyeOffsets && eyelidWeight > 0) {
+    for (const [id, pt] of ptMap.entries()) {
+      const d = eyeOffsets[id];
+      if (!d) continue;
+      const dx = d.x * eyelidWeight;
+      const dy = d.y * eyelidWeight;
+      const mag = Math.hypot(dx, dy);
+      if (mag > maxOffsetMag) maxOffsetMag = mag;
+      ptMap.set(id, { x: pt.x + dx, y: pt.y + dy });
+    }
+  }
+  const hasLidOffset = maxOffsetMag > 1e-5;
+
   const upperPts = activeSet.upperLidIds.map((id, idx, arr) => {
     const p = ptMap.get(id) ?? { x: 0.5, y: 0.5 };
     // Apply subtle eyeWide upward lift on interior upper lid points when open
@@ -139,7 +160,7 @@ function computeEyeCurves(
     return { ...p };
   });
 
-  // Measure actual geometric closure (including manual lowering of Start 0% vertices below the raw open arch)
+  // Measure actual geometric closure (manual Start 0% drop check applies ONLY to Sofie Pose A)
   const rawOpenArchY = eye.side === 'right' ? 0.405 : 0.404;
   const startTop = startMap.get(activeSet.upperLidIds[Math.floor(activeSet.upperLidIds.length / 2)]);
   const curTop = upperPts[Math.floor(upperPts.length / 2)];
@@ -147,9 +168,10 @@ function computeEyeCurves(
   const openSpan = startTop && botMid ? Math.max(0.01, botMid.y - startTop.y) : 0.05;
   const rawOpenSpan = botMid ? Math.max(0.01, botMid.y - rawOpenArchY) : 0.065;
   const curDrop = startTop && curTop ? Math.max(0, curTop.y - startTop.y) : 0;
-  const manualStartDrop = curTop ? Math.max(0, curTop.y - rawOpenArchY - 0.0015) : 0;
+  const manualStartDrop =
+    isSofiePoseA && curTop ? Math.max(0, curTop.y - rawOpenArchY - 0.0015) : 0;
   const lidClosureAmount = clamp(
-    Math.max(curDrop / openSpan, manualStartDrop / rawOpenSpan),
+    Math.max(curDrop / openSpan, isSofiePoseA ? manualStartDrop / rawOpenSpan : 0),
     0,
     1
   );
@@ -158,9 +180,12 @@ function computeEyeCurves(
     upperPts,
     creasePts,
     lowerPts,
+    ptMap,
+    hasLidOffset,
+    maxOffsetMag,
     lidClosureAmount,
     activeSet,
-    activeT: Math.max(activeT, clamp(manualStartDrop / rawOpenSpan, 0, 1)),
+    activeT: isSofiePoseA ? Math.max(activeT, clamp(manualStartDrop / rawOpenSpan, 0, 1)) : activeT,
     sourceTargetMode,
   };
 }
@@ -191,23 +216,49 @@ function renderEyeLayer(
   gazeX: number, // Normalized [-1..1] (+viewer right, -viewer left)
   gazeY: number, // Normalized [-1..1] (+down, -up)
   forceKeyformKind?: 'blink' | 'heavyLid',
-  forceT?: number
+  forceT?: number,
+  overlay?: ExpressionRenderOverlay
 ): void {
   const w = assets.width;
   const h = assets.height;
+
+  const eyelidWeight = overlay?.groupWeights.eyelids ?? 0;
+  const gazeWeight = overlay?.groupWeights.gaze ?? 0;
+  const eyeOffsets =
+    eye.side === 'right' ? overlay?.meshOffsets.eyes?.right : overlay?.meshOffsets.eyes?.left;
+  const irisOffset =
+    eye.side === 'right' ? overlay?.meshOffsets.iris?.right : overlay?.meshOffsets.iris?.left;
+  const irisDx = irisOffset && gazeWeight > 0 ? irisOffset.x * gazeWeight : 0;
+  const irisDy = irisOffset && gazeWeight > 0 ? irisOffset.y * gazeWeight : 0;
+  const hasIrisOffset = Math.abs(irisDx) > 1e-5 || Math.abs(irisDy) > 1e-5;
 
   const {
     upperPts,
     creasePts,
     lowerPts,
+    ptMap: curPtMap,
+    hasLidOffset,
+    maxOffsetMag,
     lidClosureAmount,
     activeSet,
     activeT,
     sourceTargetMode,
-  } = computeEyeCurves(eye, blinkT, heavyT, wideT, forceKeyformKind, forceT);
+  } = computeEyeCurves(
+    eye,
+    blinkT,
+    heavyT,
+    wideT,
+    forceKeyformKind,
+    forceT,
+    pose.id === 'pose_a_contact',
+    eyeOffsets,
+    eyelidWeight
+  );
 
-  const hasGaze = Math.abs(gazeX) > 0.005 || Math.abs(gazeY) > 0.005;
-  const hasLidMove = activeT > 0.004 || wideT > 0.005;
+  const hasGaze =
+    !eye.closedAtRest && (Math.abs(gazeX) > 0.005 || Math.abs(gazeY) > 0.005 || hasIrisOffset);
+  const hasLidMove = activeT > 0.004 || (!eye.closedAtRest && wideT > 0.005) || hasLidOffset;
+  const renderLidT = hasLidOffset ? Math.max(activeT, clamp(maxOffsetMag / 0.004, 0, 1)) : activeT;
 
   // PRD Requirement #1: At 0% with neutral gaze, leave original Pose A pixels completely untouched!
   if (!hasGaze && !hasLidMove) {
@@ -230,18 +281,37 @@ function renderEyeLayer(
   };
 
   // --- LAYER 1: Sclera & Independent Iris Under Eyelid Mask ---
-  if (lidClosureAmount < 0.96 && (hasGaze || wideT > 0.02)) {
+  if (!eye.closedAtRest && lidClosureAmount < 0.94 && (hasGaze || wideT > 0.02 || hasLidOffset)) {
     ctx.save();
     aperturePath();
     ctx.clip();
 
-    // Soft natural sclera gradient matching Ava's warm studio lighting
+    // Soft natural sclera gradient adapted to pose/eye shading
     const minX = upperPts[0].x * w;
     const maxX = upperPts[upperPts.length - 1].x * w;
     const minY = Math.min(...upperPts.map((p) => p.y)) * h;
     const maxY = Math.max(...lowerPts.map((p) => p.y)) * h;
     const midX = (minX + maxX) * 0.5;
     const midY = (minY + maxY) * 0.5;
+
+    const scleraSample =
+      pose.id !== 'pose_a_contact'
+        ? (eye.side === 'right' ? assets.eyeScleraSamples?.right : assets.eyeScleraSamples?.left)
+        : undefined;
+    const scleraMatch = scleraSample?.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+    const clampByte = (v: number) => Math.max(0, Math.min(255, Math.round(v)));
+    const sr = scleraMatch ? Number(scleraMatch[1]) : 0;
+    const sg = scleraMatch ? Number(scleraMatch[2]) : 0;
+    const sb = scleraMatch ? Number(scleraMatch[3]) : 0;
+    const stop0 = scleraMatch
+      ? `rgb(${clampByte(sr + 10)}, ${clampByte(sg + 10)}, ${clampByte(sb + 9)})`
+      : '#FCFBF9';
+    const stop1 = scleraMatch
+      ? `rgb(${clampByte(sr)}, ${clampByte(sg)}, ${clampByte(sb)})`
+      : '#EFE9E5';
+    const stop2 = scleraMatch
+      ? `rgb(${clampByte(sr - 28)}, ${clampByte(sg - 34)}, ${clampByte(sb - 34)})`
+      : '#D4C3BC';
 
     const scleraGrad = ctx.createRadialGradient(
       midX,
@@ -251,25 +321,36 @@ function renderEyeLayer(
       midY,
       (maxX - minX) * 0.65
     );
-    scleraGrad.addColorStop(0, '#FCFBF9');
-    scleraGrad.addColorStop(0.7, '#EFE9E5');
-    scleraGrad.addColorStop(1, '#D4C3BC');
+    scleraGrad.addColorStop(0, stop0);
+    scleraGrad.addColorStop(0.7, stop1);
+    scleraGrad.addColorStop(1, stop2);
     ctx.fillStyle = scleraGrad;
     ctx.fillRect(minX - 6, minY - 6, maxX - minX + 12, maxY - minY + 12);
 
-    // Draw the extracted crisp original iris stamp shifted by gaze (100% rigid, never distorted by lid!)
+    // Subtle warm upper-eyelid cast shadow on sclera so off-center gaze preserves 3D depth
+    if (pose.id !== 'pose_a_contact') {
+      const eyeH = Math.max(8, maxY - minY);
+      const topShadowGrad = ctx.createLinearGradient(0, minY, 0, minY + eyeH * 0.46);
+      topShadowGrad.addColorStop(0, 'rgba(54, 28, 18, 0.24)');
+      topShadowGrad.addColorStop(0.55, 'rgba(64, 34, 22, 0.08)');
+      topShadowGrad.addColorStop(1, 'rgba(64, 34, 22, 0)');
+      ctx.fillStyle = topShadowGrad;
+      ctx.fillRect(minX - 6, minY - 6, maxX - minX + 12, eyeH * 0.55 + 6);
+    }
+
+    // Draw the extracted crisp original iris stamp shifted by gaze + expression iris offset (100% rigid, never distorted by lid!)
     const stamp = eye.side === 'right' ? assets.irisStamps.right : assets.irisStamps.left;
     const gxPx = clamp(gazeX, -1, 1) * eye.maxGazeX * w;
     const gyPx = clamp(gazeY, -1, 1) * eye.maxGazeY * h;
-    const cx = eye.irisCenter.x * w + gxPx;
-    const cy = eye.irisCenter.y * h + gyPx;
+    const cx = eye.irisCenter.x * w + gxPx + irisDx * w;
+    const cy = eye.irisCenter.y * h + gyPx + irisDy * h;
     ctx.drawImage(stamp, cx - stamp.width / 2, cy - stamp.height / 2);
 
     ctx.restore();
   }
 
   // --- LAYER 2: Upper Eyelid Contact Shadow onto Eyeball (inside aperture) ---
-  if (lidClosureAmount > 0.02 && lidClosureAmount < 0.96) {
+  if (!eye.closedAtRest && lidClosureAmount > 0.02 && lidClosureAmount < 0.96) {
     ctx.save();
     aperturePath();
     ctx.clip();
@@ -287,7 +368,7 @@ function renderEyeLayer(
   }
 
   // --- LAYER 3: Upper Eyelid Skin via Disocclusion Texture & Piecewise Affine ArtMesh ---
-  if (activeT > 0.005) {
+  if (activeT > 0.005 || hasLidOffset) {
     // Select real disocclusion texture from aligned 3x3 target sheet
     const targetId =
       sourceTargetMode === 'heavyLid' ? pose.heavyLidTargetId : pose.disocclusionTargetId;
@@ -307,8 +388,19 @@ function renderEyeLayer(
         else ctx.lineTo(px, py);
       }
       // Go down right corner to upperSpline end, then follow upperSpline back to start
+      // Near full blink (>=85%), extend smoothly to lowerSpline so zero sclera sliver leaks at angled corners
+      const sealT = clamp((lidClosureAmount - 0.85) / 0.15, 0, 1);
       for (let i = upperSpline.length - 1; i >= 0; i--) {
-        ctx.lineTo(upperSpline[i].x * w, (upperSpline[i].y + 0.0012) * h);
+        const baseY = upperSpline[i].y + 0.0012;
+        let clipY = baseY;
+        if (sealT > 0 && lowerSpline.length > 0) {
+          const lowIdx = Math.min(
+            lowerSpline.length - 1,
+            Math.round((i / Math.max(1, upperSpline.length - 1)) * (lowerSpline.length - 1))
+          );
+          clipY = lerp(baseY, Math.max(baseY, lowerSpline[lowIdx].y + 0.003), sealT);
+        }
+        ctx.lineTo(upperSpline[i].x * w, clipY * h);
       }
       ctx.closePath();
     };
@@ -317,22 +409,44 @@ function renderEyeLayer(
     lidRegionClip();
     ctx.clip();
 
-    // Soft base fill using sampled natural eyelid tone (prevents any sub-pixel transparency gap)
-    const skinAlpha = clamp(activeT * 3.8, 0, 1);
+    const eyeSkin =
+      (eye.side === 'right' ? assets.eyeSkinSamples?.right : assets.eyeSkinSamples?.left) ??
+      assets.skinSample;
+
+    // Soft base fill using sampled natural eyelid tone + 3D dome gradient when no target sheet exists
+    const skinAlpha = clamp(renderLidT * 3.8, 0, 1);
     ctx.globalAlpha = skinAlpha;
-    ctx.fillStyle = assets.skinSample;
-    ctx.fill();
+    if (disocclusionTex) {
+      ctx.fillStyle = eyeSkin;
+      ctx.fill();
+    } else {
+      ctx.fillStyle = eyeSkin;
+      ctx.fill();
+      const minCreaseY = Math.min(...creaseSpline.map((p) => p.y)) * h;
+      const maxUpperY = Math.max(...upperSpline.map((p) => p.y)) * h;
+      const shadeGrad = ctx.createLinearGradient(
+        0,
+        minCreaseY,
+        0,
+        Math.max(minCreaseY + 2, maxUpperY)
+      );
+      shadeGrad.addColorStop(0, 'rgba(90, 42, 22, 0.06)');
+      shadeGrad.addColorStop(0.45, 'rgba(255, 244, 232, 0.12)');
+      shadeGrad.addColorStop(0.85, 'rgba(255, 244, 232, 0.04)');
+      shadeGrad.addColorStop(1, 'rgba(90, 42, 22, 0.16)');
+      ctx.fillStyle = shadeGrad;
+      ctx.fill();
+    }
 
     if (disocclusionTex) {
       // Sample the clean eyelid skin from the target image (using target coordinates of the ArtMesh triangles,
       // inset slightly above the target lash line so the target's dark lashes NEVER double up on the skin!)
       const targetPtMap = new Map(activeSet.points.map((p) => [p.id, p.target]));
-      const curPtMap = evaluatePointMap(activeSet.points, activeT, activeSet.useMidKeyform);
       const upperSet = new Set(activeSet.upperLidIds);
       const lashInsetY = sourceTargetMode === 'heavyLid' ? 0.009 : 0.011;
 
       // Full-opacity clean skin warp once lid moves > 15% so open eye underneath is completely hidden
-      ctx.globalAlpha = clamp(activeT * 4.5, 0, 1);
+      ctx.globalAlpha = clamp(renderLidT * 4.5, 0, 1);
 
       for (const tri of activeSet.triangles) {
         const sA = targetPtMap.get(tri.a);
@@ -364,24 +478,24 @@ function renderEyeLayer(
           1.1
         );
       }
+    }
 
-      // Subtle painted eyelid crease contour line (natural fold above closed/heavy lid)
-      if (lidClosureAmount > 0.25) {
-        ctx.beginPath();
-        for (let i = 1; i < creaseSpline.length - 1; i++) {
-          const u = i / (creaseSpline.length - 1);
-          const cp = creaseSpline[i];
-          const up = upperSpline[Math.min(upperSpline.length - 1, Math.round(u * (upperSpline.length - 1)))];
-          const fx = lerp(cp.x, up.x, 0.36) * w;
-          const fy = lerp(cp.y, up.y, 0.36) * h;
-          if (i === 1) ctx.moveTo(fx, fy);
-          else ctx.lineTo(fx, fy);
-        }
-        ctx.strokeStyle = `rgba(148, 86, 60, ${0.28 * lidClosureAmount})`;
-        ctx.lineWidth = Math.max(1.2, w * 0.0018);
-        ctx.lineCap = 'round';
-        ctx.stroke();
+    // Subtle painted eyelid crease contour line (natural fold above closed/heavy lid)
+    if (lidClosureAmount > 0.22) {
+      ctx.beginPath();
+      for (let i = 1; i < creaseSpline.length - 1; i++) {
+        const u = i / (creaseSpline.length - 1);
+        const cp = creaseSpline[i];
+        const up = upperSpline[Math.min(upperSpline.length - 1, Math.round(u * (upperSpline.length - 1)))];
+        const fx = lerp(cp.x, up.x, 0.36) * w;
+        const fy = lerp(cp.y, up.y, 0.36) * h;
+        if (i === 1) ctx.moveTo(fx, fy);
+        else ctx.lineTo(fx, fy);
       }
+      ctx.strokeStyle = `rgba(148, 86, 60, ${0.26 * lidClosureAmount})`;
+      ctx.lineWidth = Math.max(1.2, w * 0.0018);
+      ctx.lineCap = 'round';
+      ctx.stroke();
     }
 
     ctx.restore();
@@ -390,8 +504,8 @@ function renderEyeLayer(
     ctx.save();
     ctx.beginPath();
     tracePolyline(ctx, creaseSpline, w, h, true);
-    ctx.strokeStyle = assets.skinSample;
-    ctx.globalAlpha = 0.22 * clamp(activeT * 2.5, 0, 1);
+    ctx.strokeStyle = eyeSkin;
+    ctx.globalAlpha = 0.22 * clamp(renderLidT * 2.5, 0, 1);
     ctx.lineWidth = Math.max(4, w * 0.008);
     ctx.lineCap = 'round';
     ctx.filter = `blur(${Math.max(2, Math.round(w * 0.004))}px)`;
@@ -400,9 +514,14 @@ function renderEyeLayer(
   }
 
   // --- LAYER 4: Continuous Sculpted Upper Eyelash System Along U(t) (0% -> 100% Blink) ---
-  if (activeT > 0.004 || wideT > 0.008) {
+  if (activeT > 0.004 || (!eye.closedAtRest && wideT > 0.008) || hasLidOffset) {
+    const isNaturalLash = eye.lashStyle === 'natural';
     // Immediate high-contrast handoff so lashes NEVER dip or vanish at 5%–25% blink
-    const lashOpacity = clamp(0.45 + activeT * 6.5 + wideT * 2.5, 0, 1);
+    const lashOpacity = clamp(
+      (isNaturalLash ? 0.55 : 0.45) + renderLidT * 6.5 + wideT * 2.5,
+      0,
+      isNaturalLash ? 0.92 : 1
+    );
     const isViewerLeft = eye.side === 'right';
     const dirX = isViewerLeft ? -1 : 1;
     const n = upperSpline.length;
@@ -410,7 +529,11 @@ function renderEyeLayer(
     // Slight mid-blink & closed reinforcement so lash silhouette stays bold crossing the iris
     const closureBoost =
       1 + 0.16 * Math.sin(lidClosureAmount * Math.PI) + 0.08 * lidClosureAmount;
-    const baseThickness = Math.max(eye.lashThickness, 0.0032) * w * 1.28 * closureBoost;
+    const baseThickness =
+      Math.max(eye.lashThickness, isNaturalLash ? 0.0028 : 0.0032) *
+      w *
+      (isNaturalLash ? 0.95 : 1.28) *
+      closureBoost;
 
     ctx.save();
     ctx.globalAlpha = lashOpacity;
@@ -446,7 +569,7 @@ function renderEyeLayer(
     }
 
     ctx.save();
-    ctx.shadowColor = 'rgba(16, 7, 5, 0.44)';
+    ctx.shadowColor = isNaturalLash ? 'rgba(26, 12, 6, 0.30)' : 'rgba(16, 7, 5, 0.44)';
     ctx.shadowBlur = Math.max(1.5, baseThickness * 0.42);
     ctx.shadowOffsetY = baseThickness * 0.16;
 
@@ -455,12 +578,11 @@ function renderEyeLayer(
     for (let i = 1; i < n; i++) ctx.lineTo(topEdge[i].x, topEdge[i].y);
     for (let i = n - 1; i >= 0; i--) ctx.lineTo(botEdge[i].x, botEdge[i].y);
     ctx.closePath();
-    ctx.fillStyle = '#130A08';
+    ctx.fillStyle = isNaturalLash ? '#1E1008' : '#130A08';
     ctx.fill();
     ctx.restore();
 
-    // 4B. Sculpted filled tapered lash tufts anchored directly to U(t) (zero detachment at any t)
-    // Helper draws a pointed organic curved lash shape (wide root -> sharp curved tip)
+    // 4B. Sculpted filled tapered lash tufts anchored directly to U(t) (skipped for clean/male 'natural' lashes)
     const drawTaperedLashTuft = (
       sx: number,
       sy: number,
@@ -471,14 +593,12 @@ function renderEyeLayer(
     ) => {
       const vx = Math.cos(angleRad) * dirX;
       const vy = Math.sin(angleRad);
-      // Perpendicular to lash axis
       const px = -vy;
       const py = vx;
 
       const tipX = sx + vx * lengthPx;
       const tipY = sy + vy * lengthPx;
 
-      // Slight graceful upward curl when open, sweeping gently downward when closed
       const curlMag = lengthPx * 0.24 * curlDir;
       const ctrlMidX = lerp(sx, tipX, 0.52) + px * curlMag * dirX;
       const ctrlMidY = lerp(sy, tipY, 0.52) + py * curlMag * dirX;
@@ -506,7 +626,6 @@ function renderEyeLayer(
       ctx.fill();
     };
 
-    // 7 distinct sculpted tufts from outer corner across upper crown (matching Ava's illustrated lashes)
     const lashSpecs: Array<{
       uFromOuter: number;
       lenScale: number;
@@ -523,35 +642,38 @@ function renderEyeLayer(
       { uFromOuter: 0.575, lenScale: 1.02, rootScale: 0.19, openAngle: -1.28, closedAngle: 1.02 },
     ];
 
-    // Smooth S-curve pivot & mild 3D foreshortening (keeps >= 86% length even at 50% mid-blink!)
     const easedClosure = 0.5 - 0.5 * Math.cos(lidClosureAmount * Math.PI);
     const foreshorten = 1 - 0.14 * Math.sin(lidClosureAmount * Math.PI);
     const curlSign = lerp(1.0, -0.55, easedClosure);
 
-    ctx.fillStyle = '#130A08';
-    for (const spec of lashSpecs) {
-      const u = isViewerLeft ? spec.uFromOuter : 1 - spec.uFromOuter;
-      const exactIdx = clamp(u * (n - 1), 1, n - 2);
-      const i0 = Math.floor(exactIdx);
-      const frac = exactIdx - i0;
-      const pA = upperSpline[i0];
-      const pB = upperSpline[Math.min(n - 1, i0 + 1)];
-      const sx = lerp(pA.x, pB.x, frac) * w;
-      const sy = lerp(pA.y, pB.y, frac) * h;
+    if (!isNaturalLash) {
+      ctx.fillStyle = '#130A08';
+      for (const spec of lashSpecs) {
+        const u = isViewerLeft ? spec.uFromOuter : 1 - spec.uFromOuter;
+        const exactIdx = clamp(u * (n - 1), 1, n - 2);
+        const i0 = Math.floor(exactIdx);
+        const frac = exactIdx - i0;
+        const pA = upperSpline[i0];
+        const pB = upperSpline[Math.min(n - 1, i0 + 1)];
+        const sx = lerp(pA.x, pB.x, frac) * w;
+        const sy = lerp(pA.y, pB.y, frac) * h;
 
-      const angle = lerp(spec.openAngle, spec.closedAngle, easedClosure);
-      const lengthPx = baseThickness * spec.lenScale * foreshorten;
-      const halfRootW = Math.max(1.0, baseThickness * spec.rootScale);
+        const angle = lerp(spec.openAngle, spec.closedAngle, easedClosure);
+        const lengthPx = baseThickness * spec.lenScale * foreshorten;
+        const halfRootW = Math.max(1.0, baseThickness * spec.rootScale);
 
-      drawTaperedLashTuft(sx, sy, halfRootW, angle, lengthPx, curlSign);
+        drawTaperedLashTuft(sx, sy, halfRootW, angle, lengthPx, curlSign);
+      }
     }
 
     // 4C. Crisp velvety contact seam reinforcement when approaching closed eye (t > 60%)
     if (lidClosureAmount > 0.6) {
-      const seamAlpha = clamp((lidClosureAmount - 0.6) / 0.4, 0, 1) * 0.72;
+      const seamAlpha = clamp((lidClosureAmount - 0.6) / 0.4, 0, 1) * (isNaturalLash ? 0.62 : 0.72);
       ctx.beginPath();
       tracePolyline(ctx, upperSpline, w, h, true);
-      ctx.strokeStyle = `rgba(14, 7, 5, ${seamAlpha})`;
+      ctx.strokeStyle = isNaturalLash
+        ? `rgba(28, 14, 8, ${seamAlpha})`
+        : `rgba(14, 7, 5, ${seamAlpha})`;
       ctx.lineWidth = Math.max(1.8, baseThickness * 0.34);
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
@@ -573,10 +695,23 @@ function renderMouthLayer(
   mouth: MouthRig,
   values: BlendshapeValues,
   overrideT?: number,
-  overrideTargetId?: string
+  overrideTargetId?: string,
+  overlay?: ExpressionRenderOverlay
 ): void {
   const w = assets.width;
   const h = assets.height;
+
+  const mouthOffsets = overlay?.meshOffsets.mouth;
+  const mouthWeight = overlay?.groupWeights.mouth ?? 0;
+  let hasMouthOffset = false;
+  if (mouthOffsets && mouthWeight > 0) {
+    for (const d of Object.values(mouthOffsets)) {
+      if (d && (Math.abs(d.x * mouthWeight) > 1e-5 || Math.abs(d.y * mouthWeight) > 1e-5)) {
+        hasMouthOffset = true;
+        break;
+      }
+    }
+  }
 
   const smileBase = getRetargetBaseline(pose, 'mouthSmileLeft');
   const smileAvg = ((values.mouthSmileLeft ?? 0) + (values.mouthSmileRight ?? 0)) * 0.5;
@@ -645,12 +780,24 @@ function renderMouthLayer(
       pressAvg,
       overrideT ?? 0
     );
-    if (deformAmt <= 0.015) return;
+    if (deformAmt <= 0.015 && !hasMouthOffset) return;
 
     const effSmile = overrideT !== undefined ? overrideT : clamp(smileAvg - frownAvg * 0.85, -1, 1);
     const effJaw = overrideT !== undefined ? overrideT * 0.35 : jawOpen;
     const rx = mouth.radiusX;
     const ry = mouth.radiusY;
+
+    const clStart = mouth.points.find((p) => p.id === 'm_cl')?.start;
+    const crStart = mouth.points.find((p) => p.id === 'm_cr')?.start;
+    const vx = crStart && clStart ? crStart.x - clStart.x : rx * 2;
+    const vy = crStart && clStart ? crStart.y - clStart.y : 0;
+    const vLen = Math.hypot(vx, vy) || 1;
+    const tx = vx / vLen;
+    const ty = vy / vLen;
+    // Head-local downward normal perpendicular to the mouth line
+    const nx = -ty;
+    const ny = tx;
+    const mouthAngle = Math.atan2(ty, tx);
 
     const srcMap = new Map<string, Vec2>();
     const dstMap = new Map<string, Vec2>();
@@ -659,28 +806,58 @@ function renderMouthLayer(
       let dx = 0;
       let dy = 0;
       if (pt.id === 'm_cl') {
-        dx = -rx * 0.16 * effSmile;
-        dy = -ry * 0.52 * effSmile;
+        dx = -tx * rx * 0.14 * effSmile - nx * ry * 0.48 * effSmile;
+        dy = -ty * rx * 0.14 * effSmile - ny * ry * 0.48 * effSmile;
       } else if (pt.id === 'm_cr') {
-        dx = rx * 0.16 * effSmile;
-        dy = -ry * 0.52 * effSmile;
+        dx = tx * rx * 0.14 * effSmile - nx * ry * 0.48 * effSmile;
+        dy = ty * rx * 0.14 * effSmile - ny * ry * 0.48 * effSmile;
       } else if (pt.id === 'm_tc') {
-        dy = -ry * 0.12 * effJaw + ry * 0.14 * pressAvg;
+        const d = -ry * 0.10 * effJaw + ry * 0.12 * pressAvg;
+        dx = nx * d;
+        dy = ny * d;
       } else if (pt.id === 'm_bc') {
-        dy = ry * 0.72 * effJaw - ry * 0.18 * pressAvg + ry * 0.16 * Math.max(0, effSmile);
+        const d = ry * 0.62 * effJaw - ry * 0.16 * pressAvg + ry * 0.14 * Math.max(0, effSmile);
+        dx = nx * d;
+        dy = ny * d;
       } else if (pt.id === 'm_bl' || pt.id === 'm_br') {
-        dy = ry * 0.45 * effJaw - ry * 0.12 * pressAvg;
+        const d = ry * 0.38 * effJaw - ry * 0.10 * pressAvg;
+        dx = nx * d;
+        dy = ny * d;
       }
-      dstMap.set(pt.id, { x: pt.start.x + dx, y: pt.start.y + dy });
+      const off = mouthOffsets?.[pt.id];
+      const ox = off && mouthWeight > 0 ? off.x * mouthWeight : 0;
+      const oy = off && mouthWeight > 0 ? off.y * mouthWeight : 0;
+      dstMap.set(pt.id, { x: pt.start.x + dx + ox, y: pt.start.y + dy + oy });
     }
 
-    // Subtle dark interior oral shadow when jaw opens
+    // Clip strictly inside the deformed outer lip contour so surrounding skin/nose/knuckles are never touched
+    const lipOutlineIds = ['m_tl', 'm_tc', 'm_tr', 'm_cr', 'm_br', 'm_bc', 'm_bl', 'm_cl'];
+    const lipOutline = lipOutlineIds.map((id) => dstMap.get(id)).filter((p): p is Vec2 => Boolean(p));
+
+    ctx.save();
+    if (lipOutline.length >= 6) {
+      ctx.beginPath();
+      tracePolyline(ctx, lipOutline, w, h, true);
+      ctx.closePath();
+      ctx.clip();
+    }
+
+    // Subtle dark interior oral shadow when jaw opens (strictly inside lip clip)
     if (effJaw > 0.08) {
-      const mCx = mouth.center.x * w;
-      const mCy = (mouth.center.y + ry * 0.2 * effJaw) * h;
+      const mCc = dstMap.get('m_cc') ?? mouth.center;
+      const mCx = (mCc.x + nx * ry * 0.18 * effJaw) * w;
+      const mCy = (mCc.y + ny * ry * 0.18 * effJaw) * h;
       ctx.save();
       ctx.beginPath();
-      ctx.ellipse(mCx, mCy, rx * 0.62 * w, ry * (0.22 + 0.58 * effJaw) * h, 0, 0, Math.PI * 2);
+      ctx.ellipse(
+        mCx,
+        mCy,
+        rx * 0.60 * w,
+        ry * (0.20 + 0.52 * effJaw) * h,
+        mouthAngle,
+        0,
+        Math.PI * 2
+      );
       ctx.fillStyle = `rgba(54, 18, 22, ${clamp(effJaw * 0.78, 0, 0.78).toFixed(3)})`;
       ctx.fill();
       ctx.restore();
@@ -711,64 +888,120 @@ function renderMouthLayer(
         dC.y * h
       );
     }
+    ctx.restore();
     return;
   }
 
-  if (totalBlend <= 0.008) return;
+  if (totalBlend > 0.008) {
+    const cx = mouth.center.x * w;
+    const cy = (mouth.center.y + 0.002) * h;
+    const rx = mouth.radiusX * 1.28 * w;
+    const ry = mouth.radiusY * 1.38 * h;
 
-  const cx = mouth.center.x * w;
-  const cy = (mouth.center.y + 0.002) * h;
-  const rx = mouth.radiusX * 1.28 * w;
-  const ry = mouth.radiusY * 1.38 * h;
+    const patchW = Math.ceil(rx * 2.3);
+    const patchH = Math.ceil(ry * 2.4);
+    const patch = document.createElement('canvas');
+    patch.width = patchW;
+    patch.height = patchH;
+    const pCtx = patch.getContext('2d')!;
+    const ox = cx - patchW * 0.5;
+    const oy = cy - patchH * 0.5;
 
-  const patchW = Math.ceil(rx * 2.3);
-  const patchH = Math.ceil(ry * 2.4);
-  const patch = document.createElement('canvas');
-  patch.width = patchW;
-  patch.height = patchH;
-  const pCtx = patch.getContext('2d')!;
-  const ox = cx - patchW * 0.5;
-  const oy = cy - patchH * 0.5;
+    const drawMouthTex = (targetId: string, alpha: number) => {
+      if (alpha <= 0.008) return;
+      const tex = assets.alignedTargets.get(targetId);
+      if (!tex) return;
+      pCtx.save();
+      pCtx.globalAlpha = clamp(alpha, 0, 1);
+      pCtx.drawImage(tex, ox, oy, patchW, patchH, 0, 0, patchW, patchH);
+      pCtx.restore();
+    };
 
-  const drawMouthTex = (targetId: string, alpha: number) => {
-    if (alpha <= 0.008) return;
-    const tex = assets.alignedTargets.get(targetId);
-    if (!tex) return;
+    // Start with active base mouth underneath
+    pCtx.drawImage(assets.referenceCanvas, ox, oy, patchW, patchH, 0, 0, patchW, patchH);
+
+    if (overrideT !== undefined && overrideTargetId) {
+      drawMouthTex(overrideTargetId, customTargetW);
+    } else {
+      drawMouthTex(pose.mildSmileMouthTargetId, mildSmileW);
+      drawMouthTex(pose.happyMouthTargetId ?? 'exp_happy', happyOpenW);
+      drawMouthTex(pose.neutralMouthTargetId, neutralW);
+      drawMouthTex(pose.wonderMouthTargetId ?? 'exp_wonder', wonderW);
+      drawMouthTex(pose.boredMouthTargetId, boredW);
+    }
+
+    // Soft elliptical alpha mask so freckles and chin contour blend seamlessly
     pCtx.save();
-    pCtx.globalAlpha = clamp(alpha, 0, 1);
-    pCtx.drawImage(tex, ox, oy, patchW, patchH, 0, 0, patchW, patchH);
+    pCtx.globalCompositeOperation = 'destination-in';
+    pCtx.translate(patchW * 0.5, patchH * 0.5);
+    pCtx.scale(1, patchH / patchW);
+    const grad = pCtx.createRadialGradient(0, 0, patchW * 0.25, 0, 0, patchW * 0.48);
+    grad.addColorStop(0, 'rgba(0,0,0,1)');
+    grad.addColorStop(0.68, 'rgba(0,0,0,0.92)');
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    pCtx.fillStyle = grad;
+    pCtx.fillRect(-patchW, -patchW, patchW * 2, patchW * 2);
     pCtx.restore();
-  };
 
-  // Start with active base mouth underneath
-  pCtx.drawImage(assets.referenceCanvas, ox, oy, patchW, patchH, 0, 0, patchW, patchH);
-
-  if (overrideT !== undefined && overrideTargetId) {
-    drawMouthTex(overrideTargetId, customTargetW);
-  } else {
-    drawMouthTex(pose.mildSmileMouthTargetId, mildSmileW);
-    drawMouthTex(pose.happyMouthTargetId ?? 'exp_happy', happyOpenW);
-    drawMouthTex(pose.neutralMouthTargetId, neutralW);
-    drawMouthTex(pose.wonderMouthTargetId ?? 'exp_wonder', wonderW);
-    drawMouthTex(pose.boredMouthTargetId, boredW);
+    ctx.save();
+    ctx.drawImage(patch, ox, oy);
+    ctx.restore();
   }
 
-  // Soft elliptical alpha mask so freckles and chin contour blend seamlessly
-  pCtx.save();
-  pCtx.globalCompositeOperation = 'destination-in';
-  pCtx.translate(patchW * 0.5, patchH * 0.5);
-  pCtx.scale(1, patchH / patchW);
-  const grad = pCtx.createRadialGradient(0, 0, patchW * 0.25, 0, 0, patchW * 0.48);
-  grad.addColorStop(0, 'rgba(0,0,0,1)');
-  grad.addColorStop(0.68, 'rgba(0,0,0,0.92)');
-  grad.addColorStop(1, 'rgba(0,0,0,0)');
-  pCtx.fillStyle = grad;
-  pCtx.fillRect(-patchW, -patchW, patchW * 2, patchW * 2);
-  pCtx.restore();
+  // Optional per-expression mouth ArtMesh fine-tuning on poses with 3x3 target sheets
+  if (hasMouthOffset && mouthOffsets && mouth.points.length >= 9 && mouth.triangles.length > 0) {
+    const srcCanvas = document.createElement('canvas');
+    srcCanvas.width = w;
+    srcCanvas.height = h;
+    srcCanvas.getContext('2d')!.drawImage(ctx.canvas, 0, 0, w, h);
 
-  ctx.save();
-  ctx.drawImage(patch, ox, oy);
-  ctx.restore();
+    const srcMap = new Map<string, Vec2>();
+    const dstMap = new Map<string, Vec2>();
+    for (const pt of mouth.points) {
+      srcMap.set(pt.id, pt.start);
+      const off = mouthOffsets[pt.id];
+      const ox = off && mouthWeight > 0 ? off.x * mouthWeight : 0;
+      const oy = off && mouthWeight > 0 ? off.y * mouthWeight : 0;
+      dstMap.set(pt.id, { x: pt.start.x + ox, y: pt.start.y + oy });
+    }
+
+    const lipOutlineIds = ['m_tl', 'm_tc', 'm_tr', 'm_cr', 'm_br', 'm_bc', 'm_bl', 'm_cl'];
+    const lipOutline = lipOutlineIds.map((id) => dstMap.get(id)).filter((p): p is Vec2 => Boolean(p));
+
+    ctx.save();
+    if (lipOutline.length >= 6) {
+      ctx.beginPath();
+      tracePolyline(ctx, lipOutline, w, h, true);
+      ctx.closePath();
+      ctx.clip();
+    }
+    for (const tri of mouth.triangles) {
+      const sA = srcMap.get(tri.a);
+      const sB = srcMap.get(tri.b);
+      const sC = srcMap.get(tri.c);
+      const dA = dstMap.get(tri.a);
+      const dB = dstMap.get(tri.b);
+      const dC = dstMap.get(tri.c);
+      if (!sA || !sB || !sC || !dA || !dB || !dC) continue;
+      drawTexturedTriangle(
+        ctx,
+        srcCanvas,
+        sA.x * w,
+        sA.y * h,
+        sB.x * w,
+        sB.y * h,
+        sC.x * w,
+        sC.y * h,
+        dA.x * w,
+        dA.y * h,
+        dB.x * w,
+        dB.y * h,
+        dC.x * w,
+        dC.y * h
+      );
+    }
+    ctx.restore();
+  }
 }
 
 /**
@@ -778,8 +1011,10 @@ export function renderAvaFrame(
   ctx: CanvasRenderingContext2D,
   pose: BasePose,
   assets: LoadedPoseAssets,
-  values: BlendshapeValues
+  values: BlendshapeValues,
+  overlay?: ExpressionRenderOverlay
 ): void {
+  if (assets.sourceUrl && assets.sourceUrl !== pose.referenceImageUrl) return;
   const w = assets.width;
   const h = assets.height;
 
@@ -824,8 +1059,34 @@ export function renderAvaFrame(
   const gazeXR = clamp(values.eyeLookInRight - values.eyeLookOutRight, -1, 1);
   const gazeYR = clamp(values.eyeLookDownRight - values.eyeLookUpRight, -1, 1);
 
-  renderEyeLayer(ctx, pose, assets, pose.rig.rightEye, blinkR, squintR, wideR, gazeXR, gazeYR);
-  renderEyeLayer(ctx, pose, assets, pose.rig.leftEye, blinkL, squintL, wideL, gazeXL, gazeYL);
+  renderEyeLayer(
+    ctx,
+    pose,
+    assets,
+    pose.rig.rightEye,
+    blinkR,
+    squintR,
+    wideR,
+    gazeXR,
+    gazeYR,
+    undefined,
+    undefined,
+    overlay
+  );
+  renderEyeLayer(
+    ctx,
+    pose,
+    assets,
+    pose.rig.leftEye,
+    blinkL,
+    squintL,
+    wideL,
+    gazeXL,
+    gazeYL,
+    undefined,
+    undefined,
+    overlay
+  );
 
   // 3. Universal Z-ordered SceneElements (with parent-child bindings for eyelashes, iris catchlights, hair, etc.)
   if (pose.rig.elements && pose.rig.elements.length > 0) {
@@ -879,11 +1140,11 @@ export function renderAvaFrame(
       }
     }
 
-    renderSceneElements(ctx, pose, assets, tMap, extraOffsets);
+    renderSceneElements(ctx, pose, assets, tMap, extraOffsets, false, overlay);
   }
 
   // 4. Mouth & cheeks (respecting active pose baseline)
-  renderMouthLayer(ctx, pose, assets, pose.rig.mouth, values);
+  renderMouthLayer(ctx, pose, assets, pose.rig.mouth, values, undefined, undefined, overlay);
   ctx.restore();
 }
 
@@ -897,6 +1158,7 @@ export function renderArtMeshEditorFrame(
   assets: LoadedPoseAssets,
   opts: RenderEditorOptions
 ): void {
+  if (assets.sourceUrl && assets.sourceUrl !== pose.referenceImageUrl) return;
   const w = assets.width;
   const h = assets.height;
   ctx.clearRect(0, 0, w, h);
@@ -1223,7 +1485,7 @@ export function renderArtMeshEditorFrame(
     }
 
     // Iris zone indicator
-    if (opts.debug.irisZone) {
+    if (opts.debug.irisZone && !eye.closedAtRest) {
       ctx.save();
       const icx = (eye.irisCenter.x + gazeX * eye.maxGazeX) * w;
       const icy = (eye.irisCenter.y + gazeY * eye.maxGazeY) * h;
@@ -1299,6 +1561,7 @@ export function renderArtMeshEditorFrame(
     if (opts.activeEye === 'left' || opts.activeEye === 'both') gazeEyes.push(pose.rig.leftEye);
 
     for (const eye of gazeEyes) {
+      if (eye.closedAtRest) continue;
       const keySet = eye.blink;
       const ptMap = evaluatePointMap(keySet.points, 0, false);
 

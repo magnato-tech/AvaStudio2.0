@@ -1,8 +1,9 @@
 import { CharacterProject } from '../types/studio';
 
 const DB_NAME = 'ava_studio_2_local_db';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_NAME = 'projects';
+const EXPRESSION_IMAGES_STORE = 'expressionImages';
 const ACTIVE_KEY = 'active_project';
 const WORKSPACE_KEY = 'workspace_multi_char_v1';
 
@@ -22,6 +23,9 @@ function openDb(): Promise<IDBDatabase> {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(EXPRESSION_IMAGES_STORE)) {
+        db.createObjectStore(EXPRESSION_IMAGES_STORE);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -112,5 +116,79 @@ export async function clearProjectLocalDb(): Promise<void> {
     });
   } catch {
     // ignore
+  }
+}
+
+export async function getExpressionImageFromLocalDb(imageId: string): Promise<string | null> {
+  if (!imageId) return null;
+  try {
+    const db = await openDb();
+    return await new Promise<string | null>((resolve, reject) => {
+      const tx = db.transaction(EXPRESSION_IMAGES_STORE, 'readonly');
+      const store = tx.objectStore(EXPRESSION_IMAGES_STORE);
+      const req = store.get(imageId);
+      req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function saveExpressionImageToLocalDb(imageId: string, dataUrl: string): Promise<void> {
+  if (!imageId || !dataUrl) return;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EXPRESSION_IMAGES_STORE, 'readwrite');
+      const store = tx.objectStore(EXPRESSION_IMAGES_STORE);
+      const req = store.put(dataUrl, imageId);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // Silent fallback if storage quota or private mode blocks IndexedDB
+  }
+}
+
+export async function deleteExpressionImageFromLocalDb(imageId: string): Promise<void> {
+  if (!imageId) return;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(EXPRESSION_IMAGES_STORE, 'readwrite');
+      const store = tx.objectStore(EXPRESSION_IMAGES_STORE);
+      const req = store.delete(imageId);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    // ignore
+  }
+}
+
+export async function getAllExpressionImagesFromLocalDb(): Promise<Record<string, string>> {
+  try {
+    const db = await openDb();
+    return await new Promise<Record<string, string>>((resolve, reject) => {
+      const tx = db.transaction(EXPRESSION_IMAGES_STORE, 'readonly');
+      const store = tx.objectStore(EXPRESSION_IMAGES_STORE);
+      const result: Record<string, string> = {};
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (cursor) {
+          if (typeof cursor.key === 'string' && typeof cursor.value === 'string') {
+            result[cursor.key] = cursor.value;
+          }
+          cursor.continue();
+        } else {
+          resolve(result);
+        }
+      };
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return {};
   }
 }

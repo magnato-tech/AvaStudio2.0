@@ -66,6 +66,10 @@ export interface EyeRig {
   maxGazeY: number;
   /** Upper eyelash rendering thickness (relative to image width) */
   lashThickness: number;
+  /** Render style for eyelashes during blinks ('feminine' default for backwards compat, 'natural' for male/clean rim) */
+  lashStyle?: 'feminine' | 'natural';
+  /** True when the base pose already has eyes closed at rest (e.g. laughing/jubel eyes); skips open sclera/iris synthesis */
+  closedAtRest?: boolean;
   /** Keyform set for full blink (0% open -> 100% closed) */
   blink: EyeKeyformSet;
   /** Keyform set for heavy/bored eyelid (0% open -> 100% heavy half-closed) */
@@ -112,6 +116,8 @@ export interface VectorLashStyle {
   closedPath: boolean;
   /** Automatically drive this vector lash layer from an eye's blink factor so it moves with the lid */
   followEyeBlink: EyeSide | 'none';
+  /** When true, fades in only once blink begins so 0% resting pose remains untouched */
+  revealOnBlink?: boolean;
 }
 
 export interface ElementPointMeta {
@@ -250,6 +256,44 @@ export interface EmotionTimingConfig {
   curve: EmotionEasingCurve;
 }
 
+/** Uploaded artist target image for one expression (stored separately from the pose doc). */
+export interface ExpressionTargetImage {
+  /** Key into the separate expression image store (IndexedDB `expressionImages` + Firestore `expression_images`) */
+  imageId: string;
+  fileName?: string;
+  /** Alignment of the target image over the figure (scale around center, normalized offsets) */
+  registration: { scale: number; offsetX: number; offsetY: number };
+  uploadedAt: number;
+}
+
+/**
+ * Per-expression ArtMesh fine-tuning: normalized point deltas (dx, dy) added on top of the
+ * slider-evaluated rig position, scaled by the group's playback weight (0 at Start, 1 at Target).
+ */
+export interface ExpressionMeshOffsets {
+  /** SceneElement id -> point id -> delta (brows, skin layers, Lash Booster, custom layers) */
+  elements?: Record<string, Record<string, Vec2>>;
+  /** Eyelid/crease keyform point ids (e.g. r_u1, l_c2) -> delta, applied to blink/heavyLid sets */
+  eyes?: { right?: Record<string, Vec2>; left?: Record<string, Vec2> };
+  /** Iris center delta per eye */
+  iris?: { right?: Vec2; left?: Vec2 };
+  /** Mouth keyform point id -> delta */
+  mouth?: Record<string, Vec2>;
+}
+
+/** Per element-group timing: delay before the group starts and its own in-duration (tenths of a second). */
+export interface GroupTiming {
+  delayTenths: number;
+  durationTenths: number;
+}
+
+/** Optional render overlay for an active expression (Studio + Ava Player). */
+export interface ExpressionRenderOverlay {
+  meshOffsets: ExpressionMeshOffsets;
+  /** 0..1 weight per element group (gaze weight drives iris offsets; elements map to group via element semantics) */
+  groupWeights: Record<EmotionElementGroup, number>;
+}
+
 export interface EmotionExpression {
   id: string;
   name: string;
@@ -264,6 +308,12 @@ export interface EmotionExpression {
   enabledGroups: Record<EmotionElementGroup, boolean>;
   /** Timing settings in tenths of a second + easing curve */
   timing: EmotionTimingConfig;
+  /** Uploaded target image for visual verification (Studio only, never published) */
+  targetImage?: ExpressionTargetImage;
+  /** Per-expression ArtMesh point deltas (published) */
+  meshOffsets?: ExpressionMeshOffsets;
+  /** Per-group delay + duration (published). Missing group = delay 0, duration = timing.inDurationTenths */
+  groupTiming?: Partial<Record<EmotionElementGroup, GroupTiming>>;
 }
 
 export interface ParameterRetargetConfig {

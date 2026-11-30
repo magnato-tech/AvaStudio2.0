@@ -1001,8 +1001,10 @@ export function hasAnyEnabledDelta(
 export interface EmotionPlaybackEval {
   values: BlendshapeValues;
   phase: 'in' | 'hold' | 'return' | 'done';
-  /** 0..1 blend weight between start (0) and target (1) */
+  /** 0..1 blend weight between start (0) and target (1) — max across enabled groups */
   weight: number;
+  /** Per-element-group 0..1 playback weights (respecting expr.groupTiming delay + duration) */
+  groupWeights: Record<EmotionElementGroup, number>;
   totalDurationMs: number;
   done: boolean;
 }
@@ -1015,7 +1017,21 @@ export function evaluateEmotionPlayback(
   const start = getEffectiveStartValues(expr, neutralBaseline);
   const target = getComposedTargetValues(expr, neutralBaseline);
 
-  const inMs = Math.max(100, Math.round(expr.timing.inDurationTenths) * 100);
+  const defaultInMs = Math.max(100, Math.round(expr.timing.inDurationTenths) * 100);
+  const groupTimingMs = {} as Record<EmotionElementGroup, { delayMs: number; durMs: number }>;
+  let maxEnabledInMs = 0;
+
+  for (const group of EMOTION_ELEMENT_GROUPS) {
+    const gt = expr.groupTiming?.[group.id];
+    const delayMs = Math.max(0, Math.round(gt?.delayTenths ?? 0) * 100);
+    const durMs = Math.max(100, Math.round(gt?.durationTenths ?? expr.timing.inDurationTenths) * 100);
+    groupTimingMs[group.id] = { delayMs, durMs };
+    if (expr.enabledGroups[group.id]) {
+      maxEnabledInMs = Math.max(maxEnabledInMs, delayMs + durMs);
+    }
+  }
+
+  const inMs = maxEnabledInMs > 0 ? maxEnabledInMs : defaultInMs;
   const holdMs = expr.timing.returnEnabled
     ? Math.max(0, Math.round(expr.timing.holdDurationTenths) * 100)
     : 0;
@@ -1025,39 +1041,71 @@ export function evaluateEmotionPlayback(
   const totalDurationMs = inMs + holdMs + retMs;
 
   let phase: EmotionPlaybackEval['phase'] = 'in';
-  let weight = 0;
   let done = false;
+  const groupWeights: Record<EmotionElementGroup, number> = {
+    eyelids: 0,
+    gaze: 0,
+    brows: 0,
+    mouth: 0,
+    cheeks: 0,
+  };
 
   if (elapsedMs <= 0) {
     phase = 'in';
-    weight = 0;
   } else if (elapsedMs < inMs) {
     phase = 'in';
-    weight = applyEmotionEasing(elapsedMs / inMs, expr.timing.curve);
+    for (const group of EMOTION_ELEMENT_GROUPS) {
+      if (!expr.enabledGroups[group.id]) continue;
+      const { delayMs, durMs } = groupTimingMs[group.id];
+      if (elapsedMs <= delayMs) {
+        groupWeights[group.id] = 0;
+      } else if (elapsedMs >= delayMs + durMs) {
+        groupWeights[group.id] = 1;
+      } else {
+        groupWeights[group.id] = applyEmotionEasing(
+          (elapsedMs - delayMs) / durMs,
+          expr.timing.curve
+        );
+      }
+    }
   } else if (!expr.timing.returnEnabled) {
     phase = 'done';
-    weight = 1;
     done = true;
+    for (const group of EMOTION_ELEMENT_GROUPS) {
+      groupWeights[group.id] = expr.enabledGroups[group.id] ? 1 : 0;
+    }
   } else if (elapsedMs < inMs + holdMs) {
     phase = 'hold';
-    weight = 1;
+    for (const group of EMOTION_ELEMENT_GROUPS) {
+      groupWeights[group.id] = expr.enabledGroups[group.id] ? 1 : 0;
+    }
   } else if (elapsedMs < totalDurationMs) {
     phase = 'return';
     const retProgress = (elapsedMs - inMs - holdMs) / retMs;
-    weight = 1 - applyEmotionEasing(retProgress, 'easeInOut');
+    const retW = 1 - applyEmotionEasing(retProgress, 'easeInOut');
+    for (const group of EMOTION_ELEMENT_GROUPS) {
+      groupWeights[group.id] = expr.enabledGroups[group.id] ? retW : 0;
+    }
   } else {
     phase = 'done';
-    weight = 0;
     done = true;
+  }
+
+  let weight = 0;
+  for (const group of EMOTION_ELEMENT_GROUPS) {
+    if (groupWeights[group.id] > weight) {
+      weight = groupWeights[group.id];
+    }
   }
 
   const out: BlendshapeValues = { ...start };
   for (const group of EMOTION_ELEMENT_GROUPS) {
     if (!expr.enabledGroups[group.id]) continue;
+    const gw = groupWeights[group.id];
     for (const key of group.keys) {
-      out[key] = lerp(start[key] ?? 0, target[key] ?? 0, weight);
+      out[key] = lerp(start[key] ?? 0, target[key] ?? 0, gw);
     }
   }
 
-  return { values: out, phase, weight, totalDurationMs, done };
+  return { values: out, phase, weight, groupWeights, totalDurationMs, done };
 }

@@ -21,6 +21,7 @@ import {
   getActiveFirebaseConfig,
   parseFirebaseConfigSnippet,
 } from '../storage/firestoreDb';
+import { importExpressionImages } from '../storage/expressionImageStore';
 
 interface VersionsWorkspaceProps {
   project: CharacterProject;
@@ -34,7 +35,7 @@ interface VersionsWorkspaceProps {
   onSaveVersion: (name: string, note: string) => void;
   onRestoreVersion: (version: SavedVersion) => void;
   onDeleteVersion: (versionId: string) => void;
-  onExportPackage: () => void;
+  onExportPackage: (options?: { includeTargetImages?: boolean }) => void;
   onImportPackage: (pkg: CharacterProject) => void;
   onResetAll: () => void;
   onNotify: (msg: string) => void;
@@ -75,7 +76,13 @@ export function VersionsWorkspace({
   const [versionNote, setVersionNote] = useState('');
   const [importErrors, setImportErrors] = useState<string[]>([]);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [includeTargetImages, setIncludeTargetImages] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const targetImageCount = project.poses.reduce(
+    (sum, p) => sum + (p.emotionExpressions ?? []).filter((e) => Boolean(e.targetImage?.imageId)).length,
+    0
+  );
 
   // Firestore setup form state
   const initialCfg = getActiveFirebaseConfig().config;
@@ -139,14 +146,28 @@ export function VersionsWorkspace({
     setImportErrors([]);
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text);
-      const result = validateCharacterProjectPackage(parsed);
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const rawImages =
+        parsed && typeof parsed === 'object' && parsed.expressionImages && typeof parsed.expressionImages === 'object'
+          ? (parsed.expressionImages as Record<string, string>)
+          : null;
+      const { expressionImages: _ignored, ...projectCandidate } = parsed;
+
+      const result = validateCharacterProjectPackage(projectCandidate);
       if (!result.ok) {
         setImportErrors(result.errors);
         return;
       }
+      let restoredImages = 0;
+      if (rawImages) {
+        restoredImages = await importExpressionImages(rawImages);
+      }
       onImportPackage(result.project);
-      onNotify(`Karakterpakke «${result.project.name}» importert og validert.`);
+      onNotify(
+        restoredImages > 0
+          ? `Karakterpakke «${result.project.name}» importert med ${restoredImages} målbilder.`
+          : `Karakterpakke «${result.project.name}» importert og validert.`
+      );
     } catch {
       setImportErrors(['Kunne ikke lese JSON-filen. Kontroller at filen er gyldig JSON.']);
     }
@@ -500,9 +521,22 @@ export function VersionsWorkspace({
               <p className="text-[12.5px] text-[#8E97A8] leading-relaxed">
                 Pakken inneholder karakterprofil, Pose A-referanser, alle kalibrerte nøkkelformer (start, mellomform og mål), trekanttopologi, beskyttede soner og MediaPipe-retargeting.
               </p>
+              <label className="flex items-center gap-2 text-[12px] text-[#F1F4F8]/90 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={includeTargetImages}
+                  onChange={(e) => setIncludeTargetImages(e.target.checked)}
+                  className="accent-[#E59A3C] w-3.5 h-3.5 rounded"
+                />
+                <span>
+                  Inkluder målbilder
+                  {targetImageCount > 0 ? ` (${targetImageCount} lagret)` : ''}
+                </span>
+              </label>
+
               <button
                 type="button"
-                onClick={onExportPackage}
+                onClick={() => onExportPackage({ includeTargetImages })}
                 className="inline-flex items-center gap-2 px-4 py-2 text-[13px] font-medium bg-[#E59A3C] text-[#0B0D11] rounded-md hover:bg-[#EEA94F] transition-colors whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />

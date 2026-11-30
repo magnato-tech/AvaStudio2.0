@@ -1,6 +1,7 @@
-import { BasePose, BlendshapeValues, SceneElement, Vec2 } from '../types/studio';
+import { BasePose, BlendshapeValues, ExpressionRenderOverlay, SceneElement, Vec2 } from '../types/studio';
 import { LoadedPoseAssets } from './sheetSlicer';
 import { clamp, drawTexturedTriangle, sampleCatmullRom } from './mathMesh';
+import { getElementGroup } from './rigEvaluator';
 import {
   evaluateElementPointMap,
   getElementBounds,
@@ -19,6 +20,17 @@ interface CachedTextureEntry {
 }
 
 const elementTextureCache = new Map<string, CachedTextureEntry>();
+const canvasInstanceIds = new WeakMap<HTMLCanvasElement, number>();
+let nextCanvasInstanceId = 1;
+
+function getCanvasInstanceId(canvas: HTMLCanvasElement): number {
+  let id = canvasInstanceIds.get(canvas);
+  if (id === undefined) {
+    id = nextCanvasInstanceId++;
+    canvasInstanceIds.set(canvas, id);
+  }
+  return id;
+}
 const customImageCache = new Map<string, HTMLImageElement>();
 
 function getCustomImage(url: string): HTMLImageElement | null {
@@ -83,7 +95,7 @@ function buildLocalSkinReconstructionCanvas(
     if (poly.length >= 3) excludedPolys.push(poly);
   }
 
-  const pad = Math.max(18, Math.round(w * 0.025));
+  const pad = Math.max(11, Math.round(w * 0.018));
   const x0 = Math.max(0, Math.floor(bounds.minX * w) - pad);
   const y0 = Math.max(0, Math.floor(bounds.minY * h) - pad);
   const x1 = Math.min(w - 1, Math.ceil(bounds.maxX * w) + pad);
@@ -94,9 +106,9 @@ function buildLocalSkinReconstructionCanvas(
   const refCtx = assets.referenceCanvas.getContext('2d')!;
   const refData = refCtx.getImageData(x0, y0, rw, rh).data;
 
-  // Gather clean skin boundary samples just outside startPoly (avoiding hair & dark brow)
+  // Gather clean skin boundary samples just outside startPoly (avoiding hair, dark brow & white sclera)
   const samples: { x: number; y: number; r: number; g: number; b: number }[] = [];
-  const step = Math.max(2, Math.round(rw / 36));
+  const step = Math.max(2, Math.round(rw / 52));
 
   for (let py = 0; py < rh; py += step) {
     for (let px = 0; px < rw; px += step) {
@@ -110,9 +122,18 @@ function buildLocalSkinReconstructionCanvas(
       const r = refData[idx];
       const g = refData[idx + 1];
       const b = refData[idx + 2];
-      // Accept warm/natural skin pixels (avoid dark brow stray hairs and vivid saturated orange hair)
+      // Accept warm/natural skin pixels including shadowed skin; reject dark brow/hair, orange hair, and white sclera
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      if (lum > 135 && b > 82 && r - b < 118) {
+      const rb = r - b;
+      if (
+        lum > 92 &&
+        r > 132 &&
+        g > 70 &&
+        b > 30 &&
+        g / Math.max(1, r) > 0.49 &&
+        rb > 30 &&
+        rb < 168
+      ) {
         samples.push({ x: px, y: py, r, g, b });
       }
     }
@@ -125,8 +146,11 @@ function buildLocalSkinReconstructionCanvas(
   const imgData = oCtx.createImageData(rw, rh);
   const dst = imgData.data;
 
-  // Fallback average if no clean ring pixels found
-  const fbR = 238, fbG = 175, fbB = 142;
+  // Fallback average derived from sampled skin if no clean ring pixels found
+  const rgbMatch = assets.skinSample.match(/(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/);
+  const fbR = rgbMatch ? Number(rgbMatch[1]) : 238;
+  const fbG = rgbMatch ? Number(rgbMatch[2]) : 175;
+  const fbB = rgbMatch ? Number(rgbMatch[3]) : 142;
 
   for (let py = 0; py < rh; py++) {
     for (let px = 0; px < rw; px++) {
@@ -279,7 +303,7 @@ function getCachedElementTexture(
     })
     .join('|');
 
-  const sig = `${assets.width}x${assets.height}|${pose.referenceImageUrl.slice(0, 48)}|${element.textureSource}|${element.targetExpressionId ?? ''}|${element.customTextureUrl?.slice(0, 48) ?? ''}|${JSON.stringify(startKf?.positions ?? {})}|${exSig}`;
+  const sig = `ref#${getCanvasInstanceId(assets.referenceCanvas)}|${assets.width}x${assets.height}|${pose.referenceImageUrl.slice(0, 48)}|${element.textureSource}|${element.targetExpressionId ?? ''}|${element.customTextureUrl?.slice(0, 48) ?? ''}|${JSON.stringify(startKf?.positions ?? {})}|${exSig}`;
 
   const hit = elementTextureCache.get(element.id);
   if (hit && hit.signature === sig) {
@@ -455,7 +479,8 @@ export function renderSceneElements(
   assets: LoadedPoseAssets,
   tMap: Map<string, number>,
   extraOffsets?: Map<string, (ptId: string, pt: Vec2, el: SceneElement) => Vec2>,
-  onlyAboveEyelid = false
+  onlyAboveEyelid = false,
+  overlay?: ExpressionRenderOverlay
 ): void {
   const elements = pose.rig.elements;
   if (!elements || elements.length === 0) return;
@@ -465,10 +490,27 @@ export function renderSceneElements(
 
   // Pre-compute displacement of every element so reconstruction layers know whether linked elements moved
   const displacementMap = new Map<string, number>();
+  const overlayElDisps = new Map<string, number>();
   for (const el of elements) {
     const t = tMap.get(el.id) ?? 0;
     let disp = measureElementDisplacement(el, t);
     if (extraOffsets?.has(el.id)) disp = Math.max(disp, 0.01);
+    const elOffs = overlay?.meshOffsets.elements?.[el.id];
+    if (elOffs && overlay) {
+      const grpWeight = overlay.groupWeights[getElementGroup(el)] ?? 0;
+      if (grpWeight > 0) {
+        let maxOverlayDisp = 0;
+        for (const d of Object.values(elOffs)) {
+          if (!d) continue;
+          const mag = Math.hypot(d.x * grpWeight, d.y * grpWeight);
+          if (mag > maxOverlayDisp) maxOverlayDisp = mag;
+        }
+        if (maxOverlayDisp > 1e-6) {
+          overlayElDisps.set(el.id, maxOverlayDisp);
+          disp = Math.max(disp, maxOverlayDisp);
+        }
+      }
+    }
     displacementMap.set(el.id, disp);
   }
 
@@ -510,14 +552,34 @@ export function renderSceneElements(
       }
     }
 
+    // Apply per-expression ArtMesh point offsets scaled by this element's group weight
+    const elOffsets = overlay?.meshOffsets.elements?.[el.id];
+    const grpWeight = overlay ? (overlay.groupWeights[getElementGroup(el)] ?? 0) : 0;
+    if (elOffsets && grpWeight > 0) {
+      for (const [id, pt] of curMap.entries()) {
+        const d = elOffsets[id];
+        if (d) {
+          curMap.set(id, { x: pt.x + d.x * grpWeight, y: pt.y + d.y * grpWeight });
+        }
+      }
+    }
+
+    const hasOverlayDisp = (overlayElDisps.get(el.id) ?? 0) > 1e-5;
+
     // Dedicated vector Lash Booster layer renders directly as crisp tapered vector stroke above eyelid mesh
     if (el.textureSource === 'vectorLash') {
-      renderVectorLashElement(ctx, el, curMap, w, h, effectiveOpacity);
+      let lashAlpha = effectiveOpacity;
+      if (el.vectorStyle?.revealOnBlink) {
+        if (t <= 0.005 && !hasOverlayDisp) continue;
+        const revealT = Math.max(t, hasOverlayDisp ? 0.08 : 0);
+        lashAlpha *= clamp((revealT - 0.005) / 0.075, 0, 1);
+      }
+      renderVectorLashElement(ctx, el, curMap, w, h, lashAlpha);
       continue;
     }
 
     const disp = displacementMap.get(el.id) ?? 0;
-    const isDeformed = disp > 0.0004 || Boolean(offsetFn);
+    const isDeformed = disp > 0.0004 || Boolean(offsetFn) || hasOverlayDisp;
 
     // Skip drawing static poseReference elements ONLY when nothing underneath moved—
     // Wait: foreground elements (like hair lock) MUST draw on top whenever any lower-Z element moved!
