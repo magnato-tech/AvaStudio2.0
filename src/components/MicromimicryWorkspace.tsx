@@ -28,6 +28,8 @@ import {
 } from '../types/studio';
 import { LoadedPoseAssets } from '../engine/sheetSlicer';
 import { renderAvaFrame } from '../engine/avaRenderer';
+import { subscribeMouthShapeTextures } from '../engine/mouthShape';
+import { featuresEqual, featuresToValues, sanitizeFeatures } from '../engine/autoTuneMapping';
 import { getExpressionTargetOverlay } from '../engine/rigEvaluator';
 import {
   applyPlayerSignal,
@@ -107,6 +109,34 @@ export function MicromimicryWorkspace({
   const [stagePan, setStagePan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const figureViewportRef = useRef<HTMLDivElement | null>(null);
   const panDragRef = useRef<{ clientX: number; clientY: number; panX: number; panY: number } | null>(null);
+
+  // Responsive stage: the two square preview cards grow to fill the middle area.
+  const stageAreaRef = useRef<HTMLDivElement | null>(null);
+  const [stageSide, setStageSide] = useState<number | null>(null);
+  useEffect(() => {
+    const el = stageAreaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const STAGE_PADDING = 28; // p-3.5 on both sides
+    const CARD_GAP = 14; // gap-3.5
+    const CARD_CHROME = 46; // card header + borders above/below the square image
+    const MIN_SIDE = 240;
+    const measure = () => {
+      const availW = el.clientWidth - STAGE_PADDING;
+      const availH = el.clientHeight - STAGE_PADDING;
+      if (availW <= 0 || availH <= 0) return;
+      const sideBySide = (availW - CARD_GAP) / 2;
+      const next = Math.floor(
+        sideBySide >= MIN_SIDE
+          ? Math.max(MIN_SIDE, Math.min(sideBySide, availH - CARD_CHROME))
+          : Math.max(MIN_SIDE, Math.min(availW, availH - CARD_CHROME))
+      );
+      setStageSide((prev) => (prev === next ? prev : next));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const neutralBaseline = useMemo(() => getPoseNeutralBaseline(pose), [pose]);
   const expressions = useMemo(() => getPoseEmotionExpressions(pose), [pose]);
@@ -298,6 +328,10 @@ export function MicromimicryWorkspace({
     return undefined;
   }, [playingExpressionId, playbackOverlay, manualMode, emotionEditStage, selectedExpression]);
 
+  // Re-render once the O-munn target image (real mouth pixels) has decoded
+  const [mouthTexTick, setMouthTexTick] = useState<number>(0);
+  useEffect(() => subscribeMouthShapeTextures(() => setMouthTexTick((n) => n + 1)), []);
+
   // Render Ava Engine Frame
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -309,7 +343,86 @@ export function MicromimicryWorkspace({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     renderAvaFrame(ctx, pose, assets, values, activeOverlay);
-  }, [assets, pose, values, activeOverlay]);
+  }, [assets, pose, values, activeOverlay, mouthTexTick]);
+
+  // --- Autojuster mot målbilde (Gemini via dev-server /api/auto-tune) ---
+  const [isAutoTuning, setIsAutoTuning] = useState<boolean>(false);
+
+  const handleAutoTune = useCallback(async () => {
+    if (!assets || !selectedExpression || !selectedTargetImageUrl || isAutoTuning) return;
+    setIsAutoTuning(true);
+    stopEmotionPlayback();
+    targetValuesRef.current = null;
+    setIsPlaying(false);
+    setManualMode(true);
+    setEmotionEditStage('target');
+    try {
+      const targetImg = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const img = new Image();
+        img.onload = () => resolve(img);
+        img.onerror = () => reject(new Error('Kunne ikke laste målbildet'));
+        img.src = selectedTargetImageUrl;
+      });
+      // Face region (fractions of the square image) sent to Gemini at 512 px
+      const cropFace = (src: CanvasImageSource, w: number, h: number): string => {
+        const c = document.createElement('canvas');
+        c.width = 512;
+        c.height = 512;
+        const cx = c.getContext('2d')!;
+        cx.drawImage(src, 0.27 * w, 0.26 * h, 0.46 * w, 0.46 * h, 0, 0, 512, 512);
+        return c.toDataURL('image/jpeg', 0.9);
+      };
+      const targetCrop = cropFace(targetImg, targetImg.naturalWidth, targetImg.naturalHeight);
+      const overlay = getExpressionTargetOverlay(selectedExpression);
+      const off = document.createElement('canvas');
+      off.width = assets.width;
+      off.height = assets.height;
+      const offCtx = off.getContext('2d')!;
+
+      const callApi = async (payload: Record<string, unknown>) => {
+        const res = await fetch('/api/auto-tune', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expressionName: selectedExpression.name, targetImage: targetCrop, ...payload }),
+        });
+        const data = (await res.json()) as { features?: Record<string, unknown>; notes?: string; error?: string };
+        if (!res.ok || data.error) throw new Error(data.error || `HTTP ${res.status}`);
+        return data;
+      };
+
+      // 1) Gemini classifies the TARGET into fixed categories -> calibrated slider values
+      const MAX_CHECKS = 3;
+      onNotify(`Autojusterer «${selectedExpression.name}» … analyserer målbildet`);
+      const first = await callApi({ mode: 'analyze' });
+      let features = sanitizeFeatures(first.features);
+      let current = featuresToValues(features, values);
+      setValues({ ...current });
+      let lastNotes = first.notes ?? '';
+
+      // 2) Verification rounds: render vs target, step each differing feature one category
+      for (let check = 1; check <= MAX_CHECKS; check++) {
+        onNotify(`Autojusterer «${selectedExpression.name}» … kontrollrunde ${check} av ${MAX_CHECKS}`);
+        offCtx.clearRect(0, 0, off.width, off.height);
+        renderAvaFrame(offCtx, pose, assets, current, overlay);
+        const cmp = await callApi({
+          mode: 'compare',
+          renderImage: cropFace(off, off.width, off.height),
+          currentFeatures: features,
+        });
+        const next = sanitizeFeatures(cmp.features, features);
+        lastNotes = cmp.notes ?? lastNotes;
+        if (featuresEqual(next, features)) break;
+        features = next;
+        current = featuresToValues(features, values);
+        setValues({ ...current });
+      }
+      onNotify(`Autojustert «${selectedExpression.name}». Trykk Lagre hvis du er fornøyd. ${lastNotes}`.trim());
+    } catch (err) {
+      onNotify(`Autojustering feilet: ${err instanceof Error ? err.message : 'ukjent feil'}`);
+    } finally {
+      setIsAutoTuning(false);
+    }
+  }, [assets, selectedExpression, selectedTargetImageUrl, isAutoTuning, stopEmotionPlayback, values, pose, onNotify]);
 
   // --- Emotion Expressions Panel Handlers ---
   const handleLoadExpressionStage = useCallback(
@@ -707,6 +820,82 @@ export function MicromimicryWorkspace({
     setValues((prev) => ({ ...prev, [key]: val }));
   };
 
+  // --- Simplified bipolar gaze sliders (map onto the 8 underlying eyeLook* blendshapes) ---
+  // Horizontal: negative = toward the viewer's LEFT, positive = toward the viewer's RIGHT.
+  // Vertical: negative = down, positive = up.
+  const [gazeLinked, setGazeLinked] = useState<boolean>(false);
+  // Mouth: the renderer only uses the LEFT/RIGHT average, so each pair is one slider.
+  // Munnviker: negative = corners down (mouthFrown*), positive = smile (mouthSmile*).
+  const getMouthAxis = (axis: 'smile' | 'press' | 'funnel'): number =>
+    axis === 'funnel'
+      ? values.mouthFunnel ?? 0
+      : axis === 'smile'
+      ? ((values.mouthSmileLeft ?? 0) + (values.mouthSmileRight ?? 0)) / 2 -
+        ((values.mouthFrownLeft ?? 0) + (values.mouthFrownRight ?? 0)) / 2
+      : ((values.mouthPressLeft ?? 0) + (values.mouthPressRight ?? 0)) / 2;
+  const handleMouthAxisChange = (axis: 'smile' | 'press' | 'funnel', val: number) => {
+    if (axis === 'funnel') {
+      handleSliderChange('mouthFunnel', val);
+      return;
+    }
+    stopEmotionPlayback();
+    targetValuesRef.current = null;
+    setIsPlaying(false);
+    setManualMode(true);
+    setValues((prev) =>
+      axis === 'smile'
+        ? {
+            ...prev,
+            mouthSmileLeft: Math.max(0, val),
+            mouthSmileRight: Math.max(0, val),
+            mouthFrownLeft: Math.max(0, -val),
+            mouthFrownRight: Math.max(0, -val),
+          }
+        : { ...prev, mouthPressLeft: val, mouthPressRight: val }
+    );
+  };
+
+  // Lid: negative = wide open (eyeWide*), positive = closed (eyeBlink*).
+  const [lidsLinked, setLidsLinked] = useState<boolean>(true);
+  const GAZE_KEYS = {
+    Left: { viewerLeft: 'eyeLookInLeft', viewerRight: 'eyeLookOutLeft', up: 'eyeLookUpLeft', down: 'eyeLookDownLeft', close: 'eyeBlinkLeft', wide: 'eyeWideLeft' },
+    Right: { viewerLeft: 'eyeLookOutRight', viewerRight: 'eyeLookInRight', up: 'eyeLookUpRight', down: 'eyeLookDownRight', close: 'eyeBlinkRight', wide: 'eyeWideRight' },
+  } as const;
+  const getGazeAxis = (eye: 'Left' | 'Right', axis: 'h' | 'v' | 'lid'): number => {
+    const k = GAZE_KEYS[eye];
+    if (axis === 'lid') return (values[k.close] ?? 0) - (values[k.wide] ?? 0);
+    return axis === 'h'
+      ? (values[k.viewerRight] ?? 0) - (values[k.viewerLeft] ?? 0)
+      : (values[k.up] ?? 0) - (values[k.down] ?? 0);
+  };
+  const handleGazeAxisChange = (eyes: ('Left' | 'Right')[], axis: 'h' | 'v' | 'lid', val: number) => {
+    stopEmotionPlayback();
+    targetValuesRef.current = null;
+    setIsPlaying(false);
+    setManualMode(true);
+    const pos = Math.max(0, val);
+    const neg = Math.max(0, -val);
+    setValues((prev) => {
+      const next = { ...prev };
+      for (const eye of eyes) {
+        const k = GAZE_KEYS[eye];
+        if (axis === 'lid') {
+          next[k.close] = pos;
+          next[k.wide] = neg;
+          // Hidden "Tungt lokk" would otherwise keep a minimum lid height; the lid slider owns it now
+          next[eye === 'Left' ? 'eyeSquintLeft' : 'eyeSquintRight'] = 0;
+        } else if (axis === 'h') {
+          next[k.viewerRight] = pos;
+          next[k.viewerLeft] = neg;
+        } else {
+          next[k.up] = pos;
+          next[k.down] = neg;
+        }
+      }
+      return next;
+    });
+  };
+
   const handleResetToBaseline = () => {
     handleLoadNeutralToMotor();
   };
@@ -764,10 +953,26 @@ export function MicromimicryWorkspace({
 
   const groupedParams = useMemo(() => {
     const groups = new Map<EmotionElementGroup, typeof pose.retargeting>();
+    // Hidden from the panel: "Tungt lokk" (eyeSquint*) has almost no visible effect on this rig;
+    // eyelid height is controlled with Blunk. Stored values are kept untouched for compatibility.
+    const HIDDEN_KEYS = new Set<BlendshapeKey>([
+      'eyeSquintLeft',
+      'eyeSquintRight',
+      // Kinnløft has no visual effect in the renderer
+      'cheekSquintLeft',
+      'cheekSquintRight',
+    ]);
+    // Blink + Wide are shown as one bipolar lid slider per eye (see eyelids section below).
     for (const cfg of pose.retargeting) {
+      if (HIDDEN_KEYS.has(cfg.key)) continue;
       const arr = groups.get(cfg.group) ?? [];
       arr.push(cfg);
       groups.set(cfg.group, arr);
+    }
+    // Extra brow control not present in older pose retargeting data
+    const brows = groups.get('brows');
+    if (brows && !brows.some((c) => c.key === 'browCurve')) {
+      brows.push({ key: 'browCurve', label: 'Brynkurve (S-form)', group: 'brows', baseline: 0, min: 0, max: 1, gain: 1 });
     }
     return Array.from(groups.entries());
   }, [pose.retargeting]);
@@ -899,13 +1104,25 @@ export function MicromimicryWorkspace({
 
         {/* Side-by-Side Stage: Left = Live Figure Canvas, Right = ExpressionTargetView */}
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex items-center justify-center">
+          <div
+            ref={stageAreaRef}
+            className="flex-1 min-h-0 overflow-auto p-3.5 flex items-center justify-center"
+          >
             {!assets ? (
               <div className="text-[13px] text-[#8E97A8]">Laster Ava Engine…</div>
             ) : (
-              <div className="w-full max-w-[1040px] grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start">
+              <div
+                className={
+                  stageSide
+                    ? 'flex flex-wrap justify-center gap-3.5 items-start m-auto'
+                    : 'w-full max-w-[1040px] grid grid-cols-1 lg:grid-cols-2 gap-3.5 items-start'
+                }
+              >
                 {/* Left Card: Live Figure Canvas */}
-                <div className="flex flex-col rounded-2xl border border-slate-800 bg-slate-950/90 overflow-hidden shadow-xl">
+                <div
+                  className="flex flex-col rounded-2xl border border-slate-800 bg-slate-950/90 overflow-hidden shadow-xl shrink-0"
+                  style={stageSide ? { width: stageSide } : undefined}
+                >
                   <div className="flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-800/80 bg-slate-900/70">
                     <div className="min-w-0 flex items-center gap-1.5">
                       <span className="inline-block w-1.5 h-1.5 rounded-full bg-[#22C55E] shrink-0" />
@@ -1018,6 +1235,7 @@ export function MicromimicryWorkspace({
                   expression={selectedExpression}
                   onUpdateExpression={handlePatchSelectedExpression}
                   showRegistration={true}
+                  size={stageSide ?? undefined}
                   viewZoom={syncZoom ? stageZoom : 1}
                   viewPan={syncZoom ? stagePan : { x: 0, y: 0 }}
                   onViewZoomChange={syncZoom ? setStageZoom : undefined}
@@ -1312,6 +1530,17 @@ export function MicromimicryWorkspace({
                       Finjuster i ArtMesh (dette uttrykket)
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => void handleAutoTune()}
+                    disabled={!selectedTargetImageUrl || isAutoTuning || !assets}
+                    title={selectedTargetImageUrl ? 'La Gemini sammenligne figuren med målbildet og stille spakene' : 'Last opp et målbilde først'}
+                    className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-[12px] font-medium bg-[#E59A3C] hover:bg-[#EEA94F] text-[#0B0D11] rounded-md transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                    {isAutoTuning ? 'Autojusterer …' : 'Autojuster mot målbilde'}
+                  </button>
                 </div>
               )}
 
@@ -1355,6 +1584,173 @@ export function MicromimicryWorkspace({
                         </span>
                       ) : null}
                     </div>
+                    {group === 'mouth' ? (
+                      <div className="space-y-2.5">
+                        {(
+                          [
+                            { axis: 'smile', label: 'Munnviker', hint: 'ned ← → smil', min: -1 },
+                            { axis: 'funnel', label: 'O-munn', hint: 'rund «oh»-munn', min: 0 },
+                          ] as const
+                        ).map((row) => {
+                          const val = getMouthAxis(row.axis);
+                          return (
+                            <label key={row.axis} className="block space-y-1">
+                              <div className="flex items-center justify-between text-[11.5px]">
+                                <span className="text-[#F1F4F8]/90 truncate pr-2">
+                                  {row.label}
+                                  <span className="ml-1.5 text-[10.5px] text-[#8E97A8]">{row.hint}</span>
+                                </span>
+                                <span className="font-mono tabular-nums text-[#F1F4F8] shrink-0">
+                                  {row.min < 0 && val >= 0 ? '+' : ''}
+                                  {val.toFixed(2)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={row.min}
+                                max={1}
+                                step={0.01}
+                                value={val}
+                                onChange={(e) => handleMouthAxisChange(row.axis, parseFloat(e.target.value))}
+                                onDoubleClick={() => handleMouthAxisChange(row.axis, 0)}
+                                className="studio-slider w-full"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : group === 'eyelids' ? (
+                      <div className="space-y-2.5">
+                        <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#8E97A8] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={lidsLinked}
+                            onChange={(e) => setLidsLinked(e.target.checked)}
+                          />
+                          Begge øyne likt
+                        </label>
+                        {(lidsLinked
+                          ? ([{ eyes: ['Left', 'Right'], label: 'Øyelokk' }] as const)
+                          : ([
+                              { eyes: ['Left'], label: 'Venstre øyelokk' },
+                              { eyes: ['Right'], label: 'Høyre øyelokk' },
+                            ] as const)
+                        ).map((row) => {
+                          const val = getGazeAxis(row.eyes[0], 'lid');
+                          return (
+                            <label key={row.label} className="block space-y-1">
+                              <div className="flex items-center justify-between text-[11.5px]">
+                                <span className="text-[#F1F4F8]/90 truncate pr-2">
+                                  {row.label}
+                                  <span className="ml-1.5 text-[10.5px] text-[#8E97A8]">vidåpent ← → lukket</span>
+                                </span>
+                                <span className="font-mono tabular-nums text-[#F1F4F8] shrink-0">
+                                  {val >= 0 ? '+' : ''}
+                                  {val.toFixed(2)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={-1}
+                                max={1}
+                                step={0.01}
+                                value={val}
+                                onChange={(e) =>
+                                  handleGazeAxisChange([...row.eyes], 'lid', parseFloat(e.target.value))
+                                }
+                                onDoubleClick={() => handleGazeAxisChange([...row.eyes], 'lid', 0)}
+                                className="studio-slider w-full"
+                              />
+                            </label>
+                          );
+                        })}
+                        <div className="pt-1 text-[11px] font-medium text-[#8E97A8]">Øyeform (begge øyne)</div>
+                        {(
+                          [
+                            { key: 'eyeLidFlat', label: 'Øvre lokk flatt', hint: 'buet ← → rett', min: 0 },
+                            { key: 'eyeLidTilt', label: 'Lokk skrått', hint: 'indre ned ← → ytre ned', min: -1 },
+                            { key: 'eyeLowerLidUp', label: 'Nedre lokk', hint: 'ned ← → opp', min: -1 },
+                          ] as const
+                        ).map((row) => {
+                          const val = values[row.key] ?? 0;
+                          return (
+                            <label key={row.key} className="block space-y-1">
+                              <div className="flex items-center justify-between text-[11.5px]">
+                                <span className="text-[#F1F4F8]/90 truncate pr-2">
+                                  {row.label}
+                                  <span className="ml-1.5 text-[10.5px] text-[#8E97A8]">{row.hint}</span>
+                                </span>
+                                <span className="font-mono tabular-nums text-[#F1F4F8] shrink-0">
+                                  {row.min < 0 && val >= 0 ? '+' : ''}
+                                  {val.toFixed(2)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={row.min}
+                                max={1}
+                                step={0.01}
+                                value={val}
+                                onChange={(e) => handleSliderChange(row.key, parseFloat(e.target.value))}
+                                onDoubleClick={() => handleSliderChange(row.key, 0)}
+                                className="studio-slider w-full"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : group === 'gaze' ? (
+                      <div className="space-y-2.5">
+                        <label className="inline-flex items-center gap-1.5 text-[11.5px] text-[#8E97A8] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={gazeLinked}
+                            onChange={(e) => setGazeLinked(e.target.checked)}
+                          />
+                          Begge øyne likt horisontalt
+                        </label>
+                        {(gazeLinked
+                          ? ([
+                              { eyes: ['Left', 'Right'], axis: 'h', label: 'Blikk horisontalt', hint: 'venstre ← → høyre (i bildet)' },
+                              { eyes: ['Left', 'Right'], axis: 'v', label: 'Blikk vertikalt', hint: 'ned ← → opp' },
+                            ] as const)
+                          : ([
+                              // Per-eye horizontal (allows cross-eyed / looking at own nose), shared vertical
+                              { eyes: ['Right'], axis: 'h', label: 'Øye til venstre i bildet', hint: 'horisontalt' },
+                              { eyes: ['Left'], axis: 'h', label: 'Øye til høyre i bildet', hint: 'horisontalt' },
+                              { eyes: ['Left', 'Right'], axis: 'v', label: 'Blikk vertikalt', hint: 'ned ← → opp' },
+                            ] as const)
+                        ).map((row) => {
+                          const val = getGazeAxis(row.eyes[0], row.axis);
+                          return (
+                            <label key={row.label} className="block space-y-1">
+                              <div className="flex items-center justify-between text-[11.5px]">
+                                <span className="text-[#F1F4F8]/90 truncate pr-2">
+                                  {row.label}
+                                  <span className="ml-1.5 text-[10.5px] text-[#8E97A8]">{row.hint}</span>
+                                </span>
+                                <span className="font-mono tabular-nums text-[#F1F4F8] shrink-0">
+                                  {val >= 0 ? '+' : ''}
+                                  {val.toFixed(2)}
+                                </span>
+                              </div>
+                              <input
+                                type="range"
+                                min={-1}
+                                max={1}
+                                step={0.01}
+                                value={val}
+                                onChange={(e) =>
+                                  handleGazeAxisChange([...row.eyes], row.axis, parseFloat(e.target.value))
+                                }
+                                onDoubleClick={() => handleGazeAxisChange([...row.eyes], row.axis, 0)}
+                                className="studio-slider w-full"
+                              />
+                            </label>
+                          );
+                        })}
+                      </div>
+                    ) : (
                     <div className="space-y-2.5">
                       {items.map((cfg) => {
                         const val = values[cfg.key] ?? 0;
@@ -1386,6 +1782,7 @@ export function MicromimicryWorkspace({
                         );
                       })}
                     </div>
+                    )}
                   </section>
                 );
               })}

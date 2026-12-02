@@ -406,8 +406,8 @@ export function ElementEditor({
       onChangeTool('point');
       onNotify(
         isLash
-          ? `Opprettet Lash Booster «${created.name}» låst på Z${created.zIndex} (over øyelokk-mesh).`
-          : `Opprettet «${created.name}» med ${created.points.length} kontrollpunkter (SVG-path, Z${created.zIndex}).`
+          ? `Opprettet Lash Booster «${created.name}» låst øverst i elementlagene (over øyelokk-mesh).`
+          : `Opprettet «${created.name}» med ${created.points.length} kontrollpunkter (SVG-path).`
       );
     },
     [
@@ -458,7 +458,7 @@ export function ElementEditor({
       onCreateElement(created);
       onChangeTool('point');
       onNotify(
-        `La til «${sideLabel}» låst på Z${created.zIndex} over øyelokk-mesh (følger blunk automatisk).`
+        `La til «${sideLabel}» låst øverst i elementlagene over øyelokk-mesh (følger blunk automatisk).`
       );
     },
     [
@@ -481,7 +481,7 @@ export function ElementEditor({
     setDrawingPts([]);
     onStopPreview();
     onChangeTool('draw');
-    onNotify('Tegn øyevippe-bane fritt (eller bytt til Klikkpunkter). Låses automatisk på Z ≥ 100.');
+    onNotify('Tegn øyevippe-bane fritt (eller bytt til Klikkpunkter). Låses automatisk øverst i elementlagene.');
   }, [onChangeTool, onNotify, onStopPreview]);
 
   // Keyboard shortcuts: Escape cancels drawing, Enter finishes contour, Backspace/Delete removes selected point
@@ -1663,7 +1663,7 @@ export function ElementEditor({
               <div className="flex items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#F472B6]/15 border border-[#F472B6]/35 text-[#F472B6] font-mono text-[10px]">
                   <Lock className="w-2.5 h-2.5" aria-hidden="true" />
-                  Z≥{LASH_BOOSTER_MIN_Z}
+                  Låst øverst
                 </span>
                 <button
                   type="button"
@@ -1677,7 +1677,7 @@ export function ElementEditor({
             </div>
 
             <p className="text-[11px] text-[#8E97A8] leading-snug">
-              Låser et dedikert vektor-øyevippelag over øyelokk-meshen (Z≥{LASH_BOOSTER_MIN_Z}) slik at vippene forblir skarpe og synlige gjennom hele blunket.
+              Låser et dedikert vektor-øyevippelag over øyelokk-meshen (øverst i elementlagene) slik at vippene forblir skarpe og synlige gjennom hele blunket.
             </p>
 
             {/* Adjustable Brush Thickness & Opacity sliders (live-edits selected Lash Booster OR configures new one) */}

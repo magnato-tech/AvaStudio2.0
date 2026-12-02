@@ -28,8 +28,10 @@ import {
   DebugOverlayOptions,
   EyeKeyformSet,
   EyeSelection,
+  EyeSide,
   KeyformPoint,
   KeyformStage,
+  BlendshapeValues,
   SceneElement,
   Vec2,
 } from '../types/studio';
@@ -58,6 +60,52 @@ import {
   validateElementTopology,
 } from '../engine/elementMesh';
 import { createDefaultPoseA } from '../engine/defaultProject';
+import {
+  createDefaultMouthShapeLibrary,
+  describeShapeSource,
+  getMouthShapeLibrary,
+  getShapeKeyformPoints,
+  MOUTH_DRIVER_LABELS,
+  subscribeMouthShapeTextures,
+} from '../engine/mouthShape';
+import { MouthDriverKey, MouthShapeDef, MouthShapeLibrary } from '../types/studio';
+
+/** Apply `fn` to one point set of the mouth-shape library (rest / shape mid / shape max / source). */
+function editMouthLibrary(
+  prev: BasePose,
+  shapeId: string,
+  stage: KeyformStage | 'source',
+  fn: (pts: Record<string, Vec2>) => Record<string, Vec2>
+): MouthShapeLibrary {
+  const lib = getMouthShapeLibrary(prev);
+  if (stage === 'start') return { ...lib, restPoints: fn({ ...lib.restPoints }) };
+  return {
+    ...lib,
+    shapes: lib.shapes.map((sh) => {
+      if (sh.id !== shapeId) return sh;
+      if (stage === 'source') return { ...sh, texturePoints: fn({ ...sh.texturePoints }) };
+      if (stage === 'target') return { ...sh, maxPoints: fn({ ...sh.maxPoints }) };
+      const mid =
+        sh.midPoints ??
+        Object.fromEntries(
+          Object.entries(sh.maxPoints).map(([id, m]) => {
+            const r = lib.restPoints[id] ?? m;
+            return [id, { x: (r.x + m.x) / 2, y: (r.y + m.y) / 2 }];
+          })
+        );
+      return { ...sh, midPoints: fn({ ...mid }) };
+    }),
+  };
+}
+
+function transformPointRecord(pts: Record<string, Vec2>, dx: number, dy: number, sx = 1, sy = 1): Record<string, Vec2> {
+  const vals = Object.values(pts);
+  const cx = vals.reduce((a, v) => a + v.x, 0) / Math.max(1, vals.length);
+  const cy = vals.reduce((a, v) => a + v.y, 0) / Math.max(1, vals.length);
+  return Object.fromEntries(
+    Object.entries(pts).map(([id, v]) => [id, { x: cx + (v.x - cx) * sx + dx, y: cy + (v.y - cy) * sy + dy }])
+  );
+}
 import {
   applyUniversalBaselineToPose,
   createRawZeroBaseline,
@@ -100,6 +148,9 @@ export function ArtMeshEditor({
   const [calibrationKind, setCalibrationKind] = useState<CalibrationTargetKind>('elements');
   const [expressionMode, setExpressionMode] = useState<boolean>(false);
   const [activeEye, setActiveEye] = useState<EyeSelection>('both');
+  // Side scope for the mouth (corners) and for paired scene elements (e.g. brows)
+  const [mouthSide, setMouthSide] = useState<EyeSelection>('both');
+  const [elementSidesLinked, setElementSidesLinked] = useState<boolean>(true);
   const [editStage, setEditStage] = useState<KeyformStage>('target');
   const [t, setT] = useState<number>(1);
   const [isPlayingPreview, setIsPlayingPreview] = useState<boolean>(false);
@@ -125,9 +176,103 @@ export function ArtMeshEditor({
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [hoveredPointId, setHoveredPointId] = useState<string | null>(null);
   const [previewGaze, setPreviewGaze] = useState<Vec2>({ x: 0, y: 0 });
+  // Brow max-range test (Elementlag panel): brow values previewed exactly like Mikromimikk at 100 %
+  const [previewBrowValues, setPreviewBrowValuesRaw] = useState<Partial<BlendshapeValues> | null>(null);
+  // 'anim' = pendulum normal (0 %) <-> max (100 %); 'max' = hold at max (while dragging a max-range slider)
+  const [previewBrowMode, setPreviewBrowMode] = useState<'anim' | 'max'>('anim');
+  const [browPhase, setBrowPhase] = useState(1);
+  const setPreviewBrowValues = useCallback(
+    (v: Partial<BlendshapeValues> | null, mode: 'anim' | 'max' = 'anim') => {
+      setPreviewBrowValuesRaw(v);
+      setPreviewBrowMode(mode);
+    },
+    []
+  );
+  useEffect(() => {
+    if (!previewBrowValues || previewBrowMode !== 'anim') {
+      setBrowPhase(1);
+      return;
+    }
+    let raf = 0;
+    const start = performance.now();
+    const tick = (now: number) => {
+      // 2.4 s cycle: hold normal, ease to max, hold max, ease back
+      const u = ((now - start) / 2400) % 1;
+      const tri = u < 0.15 ? 0 : u < 0.45 ? (u - 0.15) / 0.3 : u < 0.65 ? 1 : u < 0.95 ? 1 - (u - 0.65) / 0.3 : 0;
+      setBrowPhase(0.5 - 0.5 * Math.cos(Math.PI * tri));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [previewBrowValues, previewBrowMode]);
+  const effectiveBrowPreview = useMemo(
+    () =>
+      previewBrowValues
+        ? (Object.fromEntries(
+            Object.entries(previewBrowValues).map(([k, v]) => [k, (v ?? 0) * browPhase])
+          ) as Partial<BlendshapeValues>)
+        : null,
+    [previewBrowValues, browPhase]
+  );
+  // Leaving the brow tab or switching element stops the test
+  useEffect(() => {
+    setPreviewBrowValuesRaw(null);
+  }, [calibrationKind, selectedElementId]);
   const [showUniversalBasePose, setShowUniversalBasePose] = useState<boolean>(true);
+  // O-munn: edit the lip points on the target image (pixel source) instead of on the figure
+  const [mouthShapeSource, setMouthShapeSource] = useState<boolean>(false);
+  // Re-render when the O-munn target image finishes decoding
+  const [mouthTexTick, setMouthTexTick] = useState<number>(0);
+  useEffect(() => subscribeMouthShapeTextures(() => setMouthTexTick((n) => n + 1)), []);
+  const [selectedMouthShapeId, setSelectedMouthShapeId] = useState<string>('ms_o');
+  const mouthLib = useMemo(() => getMouthShapeLibrary(pose), [pose]);
+  const selectedMouthShape = mouthLib.shapes.find((s) => s.id === selectedMouthShapeId) ?? mouthLib.shapes[0];
+  const activeMouthShapeId = selectedMouthShape?.id ?? '';
+  // View of the selected shape as ArtMesh keyform points (start = shared rest, target = shape max)
+  const mouthShapeRig = useMemo(
+    () => ({
+      points: selectedMouthShape ? getShapeKeyformPoints(mouthLib, selectedMouthShape) : [],
+      texturePoints: selectedMouthShape?.texturePoints ?? {},
+      triangles: mouthLib.triangles,
+      useMidKeyform: Boolean(selectedMouthShape?.midPoints),
+    }),
+    [mouthLib, selectedMouthShape]
+  );
 
   const neutralBaseline = useMemo(() => getPoseNeutralBaseline(pose), [pose]);
+
+  // Brow rest slider: in the element tab the brows are drawn at the edit stage, so while the
+  // slider moves (and a moment after) the canvas shows the brows at their rest position instead.
+  const [browRestPreview, setBrowRestPreview] = useState(false);
+  const browRestTimerRef = useRef<number | null>(null);
+  const pulseBrowRestPreview = useCallback(() => {
+    setBrowRestPreview(true);
+    if (browRestTimerRef.current !== null) window.clearTimeout(browRestTimerRef.current);
+    browRestTimerRef.current = window.setTimeout(() => {
+      browRestTimerRef.current = null;
+      setBrowRestPreview(false);
+    }, 1600);
+  }, []);
+  useEffect(
+    () => () => {
+      if (browRestTimerRef.current !== null) window.clearTimeout(browRestTimerRef.current);
+    },
+    []
+  );
+  const browRestValues = useMemo<Partial<BlendshapeValues> | null>(
+    () =>
+      browRestPreview
+        ? {
+            browDownLeft: neutralBaseline.browDownLeft ?? 0,
+            browDownRight: neutralBaseline.browDownRight ?? 0,
+            browInnerUp: neutralBaseline.browInnerUp ?? 0,
+            browOuterUpLeft: neutralBaseline.browOuterUpLeft ?? 0,
+            browOuterUpRight: neutralBaseline.browOuterUpRight ?? 0,
+            browCurve: neutralBaseline.browCurve ?? 0,
+          }
+        : null,
+    [browRestPreview, neutralBaseline]
+  );
   const customizedBaseGroups = useMemo(() => getCustomizedBaseGroups(pose), [pose]);
 
   const updateUniversalBaselinePatch = useCallback(
@@ -263,8 +408,8 @@ export function ArtMeshEditor({
   // Focus camera nicely when switching calibration kind / active eye / element
   const focusCamera = useCallback(
     (kind: CalibrationTargetKind, eyeSel: EyeSelection, targetEl?: SceneElement | null) => {
-      if (kind === 'mouth') {
-        setZoom(2.8);
+      if (kind === 'mouth' || kind === 'mouthShape') {
+        setZoom(kind === 'mouthShape' ? 3.4 : 2.8);
         setPan({ x: pose.rig.mouth.center.x, y: pose.rig.mouth.center.y });
       } else if (kind === 'elements') {
         const el = targetEl ?? selectedElement;
@@ -330,11 +475,11 @@ export function ArtMeshEditor({
   // Helper to get active EyeKeyformSet(s) and editable points (eyelid & mouth modes)
   const getActiveEditablePoints = useCallback((): {
     point: KeyformPoint;
-    region: 'rightEye' | 'leftEye' | 'mouth';
+    region: 'rightEye' | 'leftEye' | 'mouth' | 'mouthShape';
   }[] => {
     const list: {
       point: KeyformPoint;
-      region: 'rightEye' | 'leftEye' | 'mouth';
+      region: 'rightEye' | 'leftEye' | 'mouth' | 'mouthShape';
     }[] = [];
 
     if (calibrationKind === 'blink' || calibrationKind === 'heavyLid') {
@@ -346,10 +491,34 @@ export function ArtMeshEditor({
         for (const p of pose.rig.leftEye[field].points) list.push({ point: p, region: 'leftEye' });
       }
     } else if (calibrationKind === 'mouth') {
-      for (const p of pose.rig.mouth.points) list.push({ point: p, region: 'mouth' });
+      const cx = pointsCenterX(pose.rig.mouth.points);
+      for (const p of pose.rig.mouth.points) {
+        if (pointOnSide(p, cx, mouthSide)) list.push({ point: p, region: 'mouth' });
+      }
+    } else if (calibrationKind === 'mouthShape') {
+      const cx = pointsCenterX(mouthShapeRig.points);
+      for (const p of mouthShapeRig.points) {
+        if (!pointOnSide(p, cx, mouthSide)) continue;
+        if (mouthShapeSource) {
+          // Source mode: the point sits on the target image at the same place for every stage
+          const tex = mouthShapeRig.texturePoints[p.id] ?? p.target;
+          list.push({ point: { ...p, start: tex, mid: tex, target: tex }, region: 'mouthShape' });
+        } else {
+          list.push({ point: p, region: 'mouthShape' });
+        }
+      }
     }
     return list;
-  }, [calibrationKind, activeEye, pose.rig]);
+  }, [calibrationKind, activeEye, pose.rig, mouthShapeRig, mouthShapeSource, mouthSide]);
+
+  // Mouth points outside the chosen side are drawn dimmed in the canvas
+  const mouthEditablePointIds = useMemo(
+    () =>
+      (calibrationKind === 'mouth' || calibrationKind === 'mouthShape') && mouthSide !== 'both'
+        ? getActiveEditablePoints().map((e) => e.point.id)
+        : undefined,
+    [calibrationKind, mouthSide, getActiveEditablePoints]
+  );
 
   const selectedEntry = useMemo(() => {
     const all = getActiveEditablePoints();
@@ -404,18 +573,21 @@ export function ArtMeshEditor({
       return { valid: totalInverted === 0, totalInverted, stopErrors };
     }
 
-    const mRep = validateMeshTopology(
-      pose.rig.mouth.points,
-      pose.rig.mouth.triangles,
-      pose.rig.mouth.useMidKeyform
-    );
+    const mRep =
+      calibrationKind === 'mouthShape'
+        ? validateMeshTopology(mouthShapeRig.points, mouthShapeRig.triangles, mouthShapeRig.useMidKeyform)
+        : validateMeshTopology(
+            pose.rig.mouth.points,
+            pose.rig.mouth.triangles,
+            pose.rig.mouth.useMidKeyform
+          );
     const stopErrors = QUALITY_STOPS.map((stop, idx) => ({
       t: stop,
       inverted: mRep.sampleResults[idx]?.invertedTriangles.length ?? 0,
     }));
     const totalInverted = stopErrors.reduce((acc, s) => acc + s.inverted, 0);
     return { valid: totalInverted === 0, totalInverted, stopErrors };
-  }, [calibrationKind, activeEye, pose.rig, selectedElement]);
+  }, [calibrationKind, activeEye, pose.rig, selectedElement, mouthShapeRig]);
 
   // Check whether optional mid-keyform is active for eyelid/mouth modes
   const useMidKeyform = useMemo(() => {
@@ -424,8 +596,9 @@ export function ArtMeshEditor({
       if (activeEye === 'left') return pose.rig.leftEye[field].useMidKeyform;
       return pose.rig.rightEye[field].useMidKeyform;
     }
+    if (calibrationKind === 'mouthShape') return mouthShapeRig.useMidKeyform;
     return pose.rig.mouth.useMidKeyform;
-  }, [calibrationKind, activeEye, pose.rig]);
+  }, [calibrationKind, activeEye, pose.rig, mouthShapeRig]);
 
   // --- Main Canvas + Offscreen Buffer + Quad Canvases + 5-Stop Strip Canvases ---
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -439,7 +612,7 @@ export function ArtMeshEditor({
     pointId?: string;
     elementId?: string;
     keyformId?: string;
-    region?: 'rightEye' | 'leftEye' | 'mouth';
+    region?: 'rightEye' | 'leftEye' | 'mouth' | 'mouthShape';
     eyeSide?: 'rightEye' | 'leftEye';
     lastClientX: number;
     lastClientY: number;
@@ -504,6 +677,10 @@ export function ArtMeshEditor({
       activeKeyformId: activeElementKeyform?.id ?? null,
       suppressElementVectorOverlay: calibrationKind === 'elements',
       applyUniversalBasePose: showUniversalBasePose,
+      mouthShapeSource: calibrationKind === 'mouthShape' && mouthShapeSource,
+      mouthShapeId: activeMouthShapeId,
+      editablePointIds: mouthEditablePointIds,
+      previewBrowValues: calibrationKind === 'elements' ? effectiveBrowPreview ?? browRestValues ?? undefined : undefined,
     });
 
     const canvas = mainCanvasRef.current;
@@ -539,6 +716,12 @@ export function ArtMeshEditor({
     selectedElement?.id,
     activeElementKeyform?.id,
     showUniversalBasePose,
+    mouthShapeSource,
+    activeMouthShapeId,
+    mouthEditablePointIds,
+    mouthTexTick,
+    effectiveBrowPreview,
+    browRestValues,
     zoom,
     pan,
     ensureOffscreen,
@@ -547,8 +730,8 @@ export function ArtMeshEditor({
 
   // Helper to compute clean crop focus for Quad view & 5-Stop strip
   const getRegionFocus = useCallback((): { z: number; p: Vec2 } => {
-    if (calibrationKind === 'mouth') {
-      return { z: 3.0, p: pose.rig.mouth.center };
+    if (calibrationKind === 'mouth' || calibrationKind === 'mouthShape') {
+      return { z: calibrationKind === 'mouthShape' ? 3.6 : 3.0, p: pose.rig.mouth.center };
     }
     if (calibrationKind === 'elements') {
       if (selectedElement) {
@@ -626,6 +809,7 @@ export function ArtMeshEditor({
         previewGaze: cfg.gaze,
         selectedElementId: cfg.overlays.wireframe ? selectedElement?.id ?? null : null,
         applyUniversalBasePose: showUniversalBasePose,
+        mouthShapeId: activeMouthShapeId,
       });
 
       const ctx = c.getContext('2d')!;
@@ -651,6 +835,8 @@ export function ArtMeshEditor({
     previewGaze,
     selectedElement?.id,
     showUniversalBasePose,
+    mouthTexTick,
+    activeMouthShapeId,
     getRegionFocus,
     ensureOffscreen,
     getCropRect,
@@ -699,6 +885,7 @@ export function ArtMeshEditor({
             : previewGaze,
         selectedElementId: selectedElement?.id ?? null,
         applyUniversalBasePose: showUniversalBasePose,
+        mouthShapeId: activeMouthShapeId,
       });
 
       const ctx = c.getContext('2d')!;
@@ -720,6 +907,8 @@ export function ArtMeshEditor({
     previewGaze,
     selectedElement?.id,
     showUniversalBasePose,
+    mouthTexTick,
+    activeMouthShapeId,
     getRegionFocus,
     ensureOffscreen,
     getCropRect,
@@ -829,7 +1018,7 @@ export function ArtMeshEditor({
   // Helper to update a single eyelid/mouth point coordinate at active editStage
   const updatePointCoords = useCallback(
     (
-      region: 'rightEye' | 'leftEye' | 'mouth',
+      region: 'rightEye' | 'leftEye' | 'mouth' | 'mouthShape',
       pointId: string,
       nextPos: Vec2,
       recordHistory: boolean
@@ -855,6 +1044,16 @@ export function ArtMeshEditor({
               points: mutateList(eye[field].points),
             },
           };
+        } else if (region === 'mouthShape') {
+          const locked = getMouthShapeLibrary(prev).lockedIds?.includes(pointId);
+          if (!locked) {
+            rig.mouthShapes = editMouthLibrary(
+              prev,
+              activeMouthShapeId,
+              mouthShapeSource ? 'source' : editStage,
+              (pts) => ({ ...pts, [pointId]: nextPos })
+            );
+          }
         } else {
           rig.mouth = {
             ...rig.mouth,
@@ -865,7 +1064,7 @@ export function ArtMeshEditor({
         return { ...prev, rig };
       }, recordHistory);
     },
-    [calibrationKind, editStage, onUpdatePose]
+    [calibrationKind, editStage, onUpdatePose, mouthShapeSource, activeMouthShapeId]
   );
 
   // Pointer interaction on main canvas
@@ -949,7 +1148,7 @@ export function ArtMeshEditor({
     let bestDist = hitRadius;
     let bestHit: {
       point: KeyformPoint;
-      region: 'rightEye' | 'leftEye' | 'mouth';
+      region: 'rightEye' | 'leftEye' | 'mouth' | 'mouthShape';
     } | null = null;
 
     for (const entry of getActiveEditablePoints()) {
@@ -1056,6 +1255,10 @@ export function ArtMeshEditor({
             center: { x: clamp(rig.mouth.center.x + dx, 0.05, 0.95), y: clamp(rig.mouth.center.y + dy, 0.05, 0.95) },
             points: transformPoints(rig.mouth.points, dx, dy),
           };
+        } else if (calibrationKind === 'mouthShape') {
+          rig.mouthShapes = editMouthLibrary(prev, activeMouthShapeId, mouthShapeSource ? 'source' : editStage, (pts) =>
+            transformPointRecord(pts, dx, dy)
+          );
         }
         return { ...prev, rig };
       }, shouldRecord);
@@ -1328,6 +1531,12 @@ export function ArtMeshEditor({
           ...rig[region],
           [field]: { ...rig[region][field], points: toggleLock(rig[region][field].points) },
         };
+      } else if (region === 'mouthShape') {
+        const lib = getMouthShapeLibrary(prev);
+        const locked = new Set(lib.lockedIds ?? []);
+        if (locked.has(point.id)) locked.delete(point.id);
+        else locked.add(point.id);
+        rig.mouthShapes = { ...lib, lockedIds: [...locked] };
       } else {
         rig.mouth = { ...rig.mouth, points: toggleLock(rig.mouth.points) };
       }
@@ -1349,11 +1558,11 @@ export function ArtMeshEditor({
 
       // Enforce Z-index lock above eyelid ArtMesh (>= LASH_BOOSTER_MIN_Z)
       if (cur.zLockedAboveEyelid && other.zIndex < LASH_BOOSTER_MIN_Z) {
-        onNotify(`«${cur.name}» er Z-låst over øyelokk-mesh (Z ≥ ${LASH_BOOSTER_MIN_Z}).`);
+        onNotify(`«${cur.name}» er låst over øyelokket og må ligge øverst i elementlagene.`);
         return prev;
       }
       if (other.zLockedAboveEyelid && !cur.zLockedAboveEyelid && direction === 'up') {
-        onNotify(`Kan ikke flytte over Z-låst Lash Booster (Z ≥ ${LASH_BOOSTER_MIN_Z}).`);
+        onNotify(`Kan ikke flytte over et Lash Booster-lag (låst øverst).`);
         return prev;
       }
 
@@ -1364,6 +1573,32 @@ export function ArtMeshEditor({
       });
       return { ...prev, rig: { ...prev.rig, elements: nextElements } };
     }, true);
+  };
+
+  // Layer list drag & drop: reassign the existing Z values (front-most first) in the new order, so stored
+  // data stays compatible and every renderer (ArtMesh, Mikromimikk, Player) uses the same order.
+  const handleReorderElements = (idsTopDown: string[]) => {
+    const els = pose.rig.elements ?? [];
+    const byId = new Map(els.map((e) => [e.id, e]));
+    const ordered = idsTopDown.map((id) => byId.get(id)).filter((e): e is NonNullable<typeof e> => Boolean(e));
+    if (ordered.length !== els.length) return;
+    const firstUnlocked = ordered.findIndex((e) => !e.zLockedAboveEyelid);
+    if (firstUnlocked >= 0 && ordered.slice(firstUnlocked).some((e) => e.zLockedAboveEyelid)) {
+      onNotify('Lash Booster-lag er låst over øyelokket og må ligge øverst i elementlagene.');
+      return;
+    }
+    const zs = els.map((e) => e.zIndex).sort((a, b) => b - a);
+    for (let i = 1; i < zs.length; i++) if (zs[i] >= zs[i - 1]) zs[i] = zs[i - 1] - 1;
+    const zById = new Map(ordered.map((e, i) => [e.id, zs[i]]));
+    onUpdatePose((prev) => ({
+      ...prev,
+      rig: {
+        ...prev.rig,
+        elements: (prev.rig.elements ?? []).map((el) =>
+          zById.has(el.id) ? { ...el, zIndex: zById.get(el.id)! } : el
+        ),
+      },
+    }), true);
   };
 
   const handleDuplicateElement = (elementId: string) => {
@@ -1384,7 +1619,7 @@ export function ArtMeshEditor({
       true
     );
     setSelectedElementId(copy.id);
-    onNotify(`Dupliserte «${src.name}» til Z${copy.zIndex}.`);
+    onNotify(`Dupliserte «${src.name}» som nytt elementlag øverst.`);
   };
 
   const handleDeleteElement = (elementId: string) => {
@@ -1512,6 +1747,10 @@ export function ArtMeshEditor({
             maxGazeY: clamp(rig.leftEye.maxGazeY * sy, 0.004, 0.036),
           };
         }
+      } else if (calibrationKind === 'mouthShape') {
+        rig.mouthShapes = editMouthLibrary(prev, activeMouthShapeId, mouthShapeSource ? 'source' : editStage, (pts) =>
+          transformPointRecord(pts, 0, 0, sx, sy)
+        );
       } else {
         rig.mouth = {
           ...rig.mouth,
@@ -1557,6 +1796,16 @@ export function ArtMeshEditor({
         }
       } else if (calibrationKind === 'elements') {
         rig.elements = def.rig.elements;
+      } else if (calibrationKind === 'mouthShape') {
+        // Reset the selected shape (and the shared rest mouth) to the measured defaults
+        const def = createDefaultMouthShapeLibrary({ ...prev, rig: { ...prev.rig, mouthShape: undefined } });
+        const lib = getMouthShapeLibrary(prev);
+        const defShape = def.shapes.find((s) => s.id === activeMouthShapeId);
+        rig.mouthShapes = {
+          ...lib,
+          restPoints: def.restPoints,
+          shapes: lib.shapes.map((s) => (s.id === activeMouthShapeId && defShape ? defShape : s)),
+        };
       } else {
         rig.mouth = def.rig.mouth;
       }
@@ -1575,6 +1824,113 @@ export function ArtMeshEditor({
 
   const activePointPos = selectedEntry ? getPointAtStage(selectedEntry.point, editStage) : null;
 
+  const handleSelectElement = (id: string) => {
+    const nextEl = (pose.rig.elements ?? []).find((e) => e.id === id) ?? null;
+    setSelectedElementId(id);
+    setSelectedPointId(null);
+    if (nextEl) {
+      const sorted = getSortedKeyforms(nextEl);
+      const match = sorted.find((k) => Math.abs(k.t - t) < 0.05) ?? sorted[sorted.length - 1] ?? sorted[0];
+      if (match) setActiveKeyformId(match.id);
+      focusCamera('elements', activeEye, nextEl);
+    }
+  };
+
+  // Baseline values for a left/right blendshape pair, read and written for the pressed side tag(s)
+  const sidedBaseline = (rightKey: BlendshapeKey, leftKey: BlendshapeKey, side: EyeSelection) =>
+    side === 'right'
+      ? neutralBaseline[rightKey] ?? 0
+      : side === 'left'
+        ? neutralBaseline[leftKey] ?? 0
+        : ((neutralBaseline[rightKey] ?? 0) + (neutralBaseline[leftKey] ?? 0)) * 0.5;
+  const sidedPatch = (rightKey: BlendshapeKey, leftKey: BlendshapeKey, side: EyeSelection, val: number) => {
+    const patch: Partial<Record<BlendshapeKey, number>> = {};
+    if (side !== 'left') patch[rightKey] = val;
+    if (side !== 'right') patch[leftKey] = val;
+    return patch;
+  };
+
+  const selectedSide = getElementSide(selectedElement);
+  const selectedIsBrow =
+    !!selectedElement && (selectedElement.driver.type === 'browRight' || selectedElement.driver.type === 'browLeft');
+  const counterpartElement = selectedElement ? findCounterpartElement(pose.rig.elements ?? [], selectedElement) : null;
+  const browScope: EyeSelection =
+    selectedIsBrow && selectedSide ? (elementSidesLinked && counterpartElement ? 'both' : selectedSide) : 'both';
+
+  const sideScope: {
+    title: string;
+    value: EyeSelection | null;
+    onChange?: (next: EyeSelection) => void;
+    available?: { right: boolean; left: boolean };
+    note: string;
+  } = (() => {
+    if (calibrationKind === 'blink' || calibrationKind === 'heavyLid' || calibrationKind === 'gaze') {
+      const title =
+        calibrationKind === 'blink' ? 'Øyelokk – blunk' : calibrationKind === 'heavyLid' ? 'Øyelokk – tungt lokk' : 'Iris og blikk';
+      return {
+        title,
+        value: activeEye,
+        onChange: (next) => {
+          setActiveEye(next);
+          setSelectedPointId(null);
+          focusCamera(calibrationKind, next);
+        },
+        note:
+          activeEye === 'both'
+            ? 'Begge øyne er valgt: punkter, glidebrytere og nullstilling gjelder begge.'
+            : `Bare ${activeEye === 'right' ? 'venstre' : 'høyre'} øye (i bildet) redigeres. Trykk den andre taggen for å ta med begge.`,
+      };
+    }
+    if (calibrationKind === 'mouth' || calibrationKind === 'mouthShape') {
+      return {
+        title: calibrationKind === 'mouth' ? 'Munn (klassisk rigg)' : 'Munn',
+        value: mouthSide,
+        onChange: (next) => {
+          setMouthSide(next);
+          setSelectedPointId(null);
+        },
+        note:
+          mouthSide === 'both'
+            ? 'Munnen ligger midt i ansiktet. Begge sider er valgt: alle munnpunkter og smil i hvile kan endres.'
+            : `Bare ${mouthSide === 'right' ? 'venstre' : 'høyre'} munnvik (i bildet): punktene på den siden og smil i hvile for den siden. Midtpunktene hører til begge.`,
+      };
+    }
+    // Scene elements (brows and other layers)
+    if (!selectedElement) {
+      return { title: 'Ingen element valgt', value: null, note: 'Velg et element i lagslisten for å se verktøyene for det.' };
+    }
+    if (!selectedSide) {
+      return {
+        title: selectedElement.name,
+        value: null,
+        note: 'Elementet hører ikke til én side av ansiktet (midt eller hele bildet).',
+      };
+    }
+    const other: EyeSide = selectedSide === 'right' ? 'left' : 'right';
+    return {
+      title: selectedElement.name,
+      value: selectedIsBrow && elementSidesLinked && counterpartElement ? 'both' : selectedSide,
+      available: { [selectedSide]: true, [other]: !!counterpartElement } as { right: boolean; left: boolean },
+      onChange: (next) => {
+        if (next === 'both' && selectedIsBrow) {
+          setElementSidesLinked(true);
+          return;
+        }
+        setElementSidesLinked(false);
+        const target = next === 'both' ? other : next;
+        if (target !== selectedSide && counterpartElement) handleSelectElement(counterpartElement.id);
+      },
+      note: selectedIsBrow
+        ? elementSidesLinked && counterpartElement
+          ? 'Begge bryn er valgt: maks utslag og bryn i hvile endres likt på begge.'
+          : `Bare dette brynet (${selectedSide === 'right' ? 'venstre' : 'høyre'} i bildet). Trykk den andre taggen for å endre begge likt.`
+        : counterpartElement
+          ? `Elementet ligger på ${selectedSide === 'right' ? 'venstre' : 'høyre'} side. Trykk den andre taggen for å bytte til «${counterpartElement.name}».`
+          : `Elementet ligger bare på ${selectedSide === 'right' ? 'venstre' : 'høyre'} side i bildet.`,
+    };
+  })();
+
+
   return (
     <div className="h-full flex flex-col bg-[#0B0D11] overflow-hidden">
       {/* Sub-Toolbar: Calibration Target · Eye · Keyform Stage · Tools · Undo/Redo */}
@@ -1587,8 +1943,8 @@ export function ArtMeshEditor({
                 { id: 'blink', label: 'Øyelokk: Blunk' },
                 { id: 'heavyLid', label: 'Tungt lokk' },
                 { id: 'gaze', label: 'Iris / Blikk' },
-                { id: 'elements', label: 'Øyebryn & Z-lag' },
-                { id: 'mouth', label: 'Munn' },
+                { id: 'elements', label: 'Øyebryn & elementlag' },
+                { id: 'mouthShape', label: 'Munn' },
               ] as { id: CalibrationTargetKind; label: string }[]
             ).map((item) => (
               <button
@@ -1609,7 +1965,8 @@ export function ArtMeshEditor({
                   focusCamera(item.id, activeEye);
                 }}
                 className={`px-2.5 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
-                  !expressionMode && calibrationKind === item.id
+                  !expressionMode &&
+                  (calibrationKind === item.id || (item.id === 'mouthShape' && calibrationKind === 'mouth'))
                     ? 'bg-[#191D26] text-[#F1F4F8]'
                     : 'text-[#8E97A8] hover:text-[#F1F4F8]'
                 }`}
@@ -1635,35 +1992,6 @@ export function ArtMeshEditor({
 
           {!expressionMode && (
             <>
-          {/* Eye side selector (eyelid & iris/gaze modes) */}
-          {(calibrationKind === 'blink' || calibrationKind === 'heavyLid' || calibrationKind === 'gaze') && (
-            <div className="flex items-center p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
-              {(
-                [
-                  { id: 'right', label: 'Venstre (bilde)' },
-                  { id: 'left', label: 'Høyre (bilde)' },
-                  { id: 'both', label: 'Begge' },
-                ] as { id: EyeSelection; label: string }[]
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setActiveEye(item.id);
-                    focusCamera(calibrationKind, item.id);
-                  }}
-                  className={`px-2.5 py-1 text-[12px] font-medium rounded-[5px] transition-colors whitespace-nowrap ${
-                    activeEye === item.id
-                      ? 'bg-[#191D26] text-[#F1F4F8]'
-                      : 'text-[#8E97A8] hover:text-[#F1F4F8]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
-            </div>
-          )}
-
           {/* Dynamic Stage / Preset Selector: Gaze presets | Arbitrary Element Keyforms | Start/Mid/Target */}
           {calibrationKind === 'gaze' ? (
             <div className="flex items-center p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
@@ -1951,7 +2279,7 @@ export function ArtMeshEditor({
                   />
 
                   {/* Dedicated interactive SVG-path ElementEditor overlaid pixel-exact on the canvas */}
-                  {calibrationKind === 'elements' && (
+                  {calibrationKind === 'elements' && !previewBrowValues && !browRestValues && (
                     <ElementEditor
                       pose={pose}
                       assets={assets}
@@ -2252,6 +2580,17 @@ export function ArtMeshEditor({
 
         {/* Right Inspector Sidebar (292px) */}
         <aside className="w-[292px] shrink-0 border-l border-white/[0.08] bg-[#12151C] overflow-y-auto p-4 space-y-5">
+          {/* Active element + side scope: everything below edits only this element on the pressed side(s) */}
+          <section className="space-y-2 pb-4 border-b border-white/[0.08]">
+            <div className="text-[10.5px] uppercase tracking-wide text-[#6B7385]">Aktivt element</div>
+            <h2 className="text-[13px] font-semibold text-[#F1F4F8]">{sideScope.title}</h2>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-[#8E97A8]">Side i bildet</span>
+              <SideTags value={sideScope.value} onChange={sideScope.onChange} available={sideScope.available} />
+            </div>
+            <p className="text-[11px] text-[#8E97A8] leading-snug">{sideScope.note}</p>
+          </section>
+
           {/* Topology Health / Gaze Calibration Status */}
           <section className="space-y-2 pb-4 border-b border-white/[0.08]">
             <h2 className="text-[13px] font-semibold text-[#F1F4F8]">
@@ -2338,6 +2677,46 @@ export function ArtMeshEditor({
           </section>
 
           {/* Universal Resting Base Position Quick Calibration in ArtMesh Editor */}
+          {(calibrationKind === 'mouthShape' || calibrationKind === 'mouth') && (
+            <section className="space-y-3 pb-4 border-b border-white/[0.08]">
+              <h2 className="text-[13px] font-semibold text-[#F1F4F8]">Munnformer</h2>
+              <MouthShapePanel
+                pose={pose}
+                lib={mouthLib}
+                selectedId={calibrationKind === 'mouth' ? '__classic' : activeMouthShapeId}
+                onSelect={(id) => {
+                  setSelectedPointId(null);
+                  setIsPlayingPreview(false);
+                  if (id === '__classic') {
+                    setCalibrationKind('mouth');
+                    return;
+                  }
+                  setCalibrationKind('mouthShape');
+                  setSelectedMouthShapeId(id);
+                }}
+                sourceMode={mouthShapeSource}
+                onSourceModeChange={(on) => {
+                  setMouthShapeSource(on);
+                  setIsPlayingPreview(false);
+                  if (!on) return;
+                  setT(1);
+                  setEditStage('target');
+                }}
+                onChangeLibrary={(fn) =>
+                  onUpdatePose((prev) => ({
+                    ...prev,
+                    rig: { ...prev.rig, mouthShapes: fn(getMouthShapeLibrary(prev)) },
+                  }), true)
+                }
+              />
+            </section>
+          )}
+
+          {(calibrationKind === 'blink' ||
+            calibrationKind === 'heavyLid' ||
+            calibrationKind === 'mouth' ||
+            calibrationKind === 'mouthShape' ||
+            (calibrationKind === 'elements' && selectedIsBrow)) && (
           <section className="space-y-3 pb-4 border-b border-white/[0.08]">
             <div className="flex items-center justify-between gap-2">
               <div>
@@ -2364,14 +2743,13 @@ export function ArtMeshEditor({
               )}
             </div>
 
-            {/* Resting Eyelid Slider (always available in blink, heavyLid, gaze, or elements) */}
+            {/* Resting Eyelid Slider: only where the eyelids are the active element */}
+            {(calibrationKind === 'blink' || calibrationKind === 'heavyLid') && (
             <div className="space-y-1">
               <div className="flex items-center justify-between text-[12px]">
                 <span className="text-[#F1F4F8]">Øyelokk i grunnposisjon (senk lokk)</span>
                 <span className="font-mono tabular-nums text-[11.5px] text-[#E59A3C]">
-                  {Math.round(
-                    (((neutralBaseline.eyeSquintLeft ?? 0) + (neutralBaseline.eyeSquintRight ?? 0)) * 0.5) * 100
-                  )}{' '}
+                  {Math.round(sidedBaseline('eyeSquintRight', 'eyeSquintLeft', activeEye) * 100)}{' '}
                   %
                 </span>
               </div>
@@ -2380,27 +2758,23 @@ export function ArtMeshEditor({
                 min={0}
                 max={0.8}
                 step={0.01}
-                value={((neutralBaseline.eyeSquintLeft ?? 0) + (neutralBaseline.eyeSquintRight ?? 0)) * 0.5}
+                value={sidedBaseline('eyeSquintRight', 'eyeSquintLeft', activeEye)}
                 onChange={(e) => {
                   const val = parseFloat(e.target.value);
-                  updateUniversalBaselinePatch({
-                    eyeSquintLeft: val,
-                    eyeSquintRight: val,
-                  });
+                  updateUniversalBaselinePatch(sidedPatch('eyeSquintRight', 'eyeSquintLeft', activeEye, val));
                 }}
                 className="studio-slider w-full"
                 aria-label="Øyelokk i grunnposisjon (senk øvre lokk)"
               />
             </div>
+            )}
 
-            {calibrationKind === 'elements' && (
+            {calibrationKind === 'elements' && selectedIsBrow && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[12px]">
                   <span className="text-[#F1F4F8]">Øyebryn i grunnposisjon (senk bryn)</span>
                   <span className="font-mono tabular-nums text-[11.5px] text-[#E59A3C]">
-                    {Math.round(
-                      (((neutralBaseline.browDownLeft ?? 0) + (neutralBaseline.browDownRight ?? 0)) * 0.5) * 100
-                    )}{' '}
+                    {Math.round(sidedBaseline('browDownRight', 'browDownLeft', browScope) * 100)}{' '}
                     %
                   </span>
                 </div>
@@ -2409,13 +2783,11 @@ export function ArtMeshEditor({
                   min={0}
                   max={0.75}
                   step={0.01}
-                  value={((neutralBaseline.browDownLeft ?? 0) + (neutralBaseline.browDownRight ?? 0)) * 0.5}
+                  value={sidedBaseline('browDownRight', 'browDownLeft', browScope)}
                   onChange={(e) => {
                     const val = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      browDownLeft: val,
-                      browDownRight: val,
-                    });
+                    updateUniversalBaselinePatch(sidedPatch('browDownRight', 'browDownLeft', browScope, val));
+                    pulseBrowRestPreview();
                   }}
                   className="studio-slider w-full"
                   aria-label="Øyebryn i grunnposisjon"
@@ -2423,14 +2795,12 @@ export function ArtMeshEditor({
               </div>
             )}
 
-            {calibrationKind === 'mouth' && (
+            {(calibrationKind === 'mouth' || calibrationKind === 'mouthShape') && (
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[12px]">
                   <span className="text-[#F1F4F8]">Munn / smil i grunnposisjon</span>
                   <span className="font-mono tabular-nums text-[11.5px] text-[#E59A3C]">
-                    {Math.round(
-                      (((neutralBaseline.mouthSmileLeft ?? 0) + (neutralBaseline.mouthSmileRight ?? 0)) * 0.5) * 100
-                    )}{' '}
+                    {Math.round(sidedBaseline('mouthSmileRight', 'mouthSmileLeft', mouthSide) * 100)}{' '}
                     %
                   </span>
                 </div>
@@ -2439,19 +2809,17 @@ export function ArtMeshEditor({
                   min={0}
                   max={1}
                   step={0.02}
-                  value={((neutralBaseline.mouthSmileLeft ?? 0) + (neutralBaseline.mouthSmileRight ?? 0)) * 0.5}
+                  value={sidedBaseline('mouthSmileRight', 'mouthSmileLeft', mouthSide)}
                   onChange={(e) => {
                     const val = parseFloat(e.target.value);
-                    updateUniversalBaselinePatch({
-                      mouthSmileLeft: val,
-                      mouthSmileRight: val,
-                    });
+                    updateUniversalBaselinePatch(sidedPatch('mouthSmileRight', 'mouthSmileLeft', mouthSide, val));
                   }}
                   className="studio-slider w-full"
                   aria-label="Munn i grunnposisjon"
                 />
               </div>
             )}
+
 
             {(calibrationKind === 'blink' || calibrationKind === 'heavyLid') && (
               <button
@@ -2463,6 +2831,7 @@ export function ArtMeshEditor({
               </button>
             )}
           </section>
+          )}
 
           {/* Right Inspector Core: Gaze Inspector | Universal Element Editor | Eyelid/Mouth Control Point Inspector */}
           {calibrationKind === 'gaze' ? (
@@ -2712,20 +3081,7 @@ export function ArtMeshEditor({
               selectedPointId={selectedPointId}
               currentT={t}
               isDrawing={tool === 'draw'}
-              onSelectElement={(id) => {
-                const nextEl = (pose.rig.elements ?? []).find((e) => e.id === id) ?? null;
-                setSelectedElementId(id);
-                setSelectedPointId(null);
-                if (nextEl) {
-                  const sorted = getSortedKeyforms(nextEl);
-                  const match =
-                    sorted.find((k) => Math.abs(k.t - t) < 0.05) ??
-                    sorted[sorted.length - 1] ??
-                    sorted[0];
-                  if (match) setActiveKeyformId(match.id);
-                  focusCamera('elements', activeEye, nextEl);
-                }
-              }}
+              onSelectElement={handleSelectElement}
               onStartDrawElement={() => {
                 setTool('draw');
                 setIsPlayingPreview(false);
@@ -2741,6 +3097,11 @@ export function ArtMeshEditor({
               onSyncKeyformsToAll={handleSyncElementKeyforms}
               onUpdateElement={updateSceneElement}
               onMoveElementZ={handleMoveElementZ}
+              onReorderElements={handleReorderElements}
+              previewBrowValues={previewBrowValues}
+              previewBrowPhase={previewBrowMode === 'anim' ? browPhase : 1}
+              onPreviewBrowValues={setPreviewBrowValues}
+              browRangeLinked={elementSidesLinked}
               onDuplicateElement={handleDuplicateElement}
               onDeleteElement={handleDeleteElement}
               onInsertPointOnSelectedEdge={handleInsertElementPoint}
@@ -2888,6 +3249,11 @@ export function ArtMeshEditor({
               </span>
             </div>
 
+            {calibrationKind === 'mouthShape' ? (
+              <p className="text-[11.5px] text-[#8E97A8] leading-snug">
+                Viser kildebildet til valgt munnform: {selectedMouthShape ? describeShapeSource(pose, selectedMouthShape.source).label : '–'}
+              </p>
+            ) : (
             <select
               value={debug.onionSkinTargetId}
               onChange={(e) =>
@@ -2902,6 +3268,7 @@ export function ArtMeshEditor({
                 </option>
               ))}
             </select>
+            )}
 
             <input
               type="range"
@@ -2930,13 +3297,23 @@ export function ArtMeshEditor({
               [
                 { key: 'wireframe', label: 'Trådnett (ArtMesh)' },
                 { key: 'controlPoints', label: 'Kontrollpunkter og baner' },
-                { key: 'elementsOverlay', label: 'Elementkonturer (Z-lag)' },
+                { key: 'elementsOverlay', label: 'Elementkonturer' },
                 { key: 'eyelidMask', label: 'Aktiv øyelokksmaske' },
                 { key: 'irisZone', label: 'Irissone (under lokk)' },
                 { key: 'protectedZones', label: 'Beskyttede soner (hår/skuldre)' },
                 { key: 'topologyAlerts', label: 'Trekantinversjonsvarsel' },
               ] as { key: keyof DebugOverlayOptions; label: string }[]
-            ).map((item) => (
+            )
+              .filter((item) => {
+                // Only layers that belong to the active element
+                const eyes = calibrationKind === 'blink' || calibrationKind === 'heavyLid' || calibrationKind === 'gaze';
+                if (item.key === 'eyelidMask') return eyes;
+                if (item.key === 'irisZone') return calibrationKind === 'gaze';
+                if (item.key === 'elementsOverlay' || item.key === 'protectedZones') return calibrationKind === 'elements';
+                if (item.key === 'topologyAlerts') return calibrationKind !== 'gaze';
+                return true;
+              })
+              .map((item) => (
               <label
                 key={item.key}
                 className="flex items-center justify-between text-[12.5px] text-[#F1F4F8]/90 cursor-pointer py-0.5"
@@ -2956,6 +3333,328 @@ export function ArtMeshEditor({
         </aside>
       </div>
       )}
+    </div>
+  );
+}
+
+/** Average x of the rest positions: the vertical midline of a centred element such as the mouth. */
+function pointsCenterX(points: KeyformPoint[]): number {
+  if (points.length === 0) return 0.5;
+  return points.reduce((acc, p) => acc + p.start.x, 0) / points.length;
+}
+
+/** Points on the midline belong to both sides. 'right' (anatomical) is the left half of the image. */
+function pointOnSide(p: KeyformPoint, centerX: number, side: EyeSelection): boolean {
+  if (side === 'both') return true;
+  const dx = p.start.x - centerX;
+  if (Math.abs(dx) < 0.004) return true;
+  return side === 'right' ? dx < 0 : dx > 0;
+}
+
+/** Which side of the face a scene element belongs to, from its driver or parent binding. */
+function getElementSide(el: SceneElement | null | undefined): EyeSide | null {
+  if (!el) return null;
+  if (el.driver.type === 'browRight') return 'right';
+  if (el.driver.type === 'browLeft') return 'left';
+  const key = el.driver.type === 'blendshape' ? el.driver.blendshapeKey ?? '' : '';
+  if (/Right$/.test(key)) return 'right';
+  if (/Left$/.test(key)) return 'left';
+  const parent = el.parentBinding?.target ?? 'none';
+  if (parent === 'eyelidRight' || parent === 'irisRight') return 'right';
+  if (parent === 'eyelidLeft' || parent === 'irisLeft') return 'left';
+  const blink = el.vectorStyle?.followEyeBlink;
+  if (blink === 'right' || blink === 'left') return blink;
+  return null;
+}
+
+/** Same kind of element on the other side (brow ↔ brow), if there is one. */
+function findCounterpartElement(elements: SceneElement[], el: SceneElement): SceneElement | null {
+  const side = getElementSide(el);
+  if (!side) return null;
+  const other: EyeSide = side === 'right' ? 'left' : 'right';
+  const isBrow = el.driver.type === 'browRight' || el.driver.type === 'browLeft';
+  if (isBrow) {
+    return elements.find((x) => x.id !== el.id && x.driver.type === (other === 'right' ? 'browRight' : 'browLeft')) ?? null;
+  }
+  const key = el.driver.type === 'blendshape' ? el.driver.blendshapeKey ?? '' : '';
+  if (key) {
+    const otherKey = key.replace(/(Right|Left)$/, other === 'right' ? 'Right' : 'Left');
+    const hit = elements.find((x) => x.id !== el.id && x.driver.type === 'blendshape' && x.driver.blendshapeKey === otherKey);
+    if (hit) return hit;
+  }
+  return elements.find((x) => x.id !== el.id && getElementSide(x) === other && x.textureSource === el.textureSource) ?? null;
+}
+
+/**
+ * Side tags in image orientation. A pressed (orange) tag is in scope for every edit in the panel;
+ * both pressed means the edit applies to both sides. The last pressed tag cannot be released.
+ */
+function SideTags({
+  value,
+  onChange,
+  available = { right: true, left: true },
+}: {
+  value: EyeSelection | null;
+  onChange?: (next: EyeSelection) => void;
+  available?: { right: boolean; left: boolean };
+}) {
+  const on = (side: EyeSide) => value === 'both' || value === side;
+  const toggle = (side: EyeSide) => {
+    if (!onChange || !available[side]) return;
+    const other: EyeSide = side === 'right' ? 'left' : 'right';
+    if (on(side)) {
+      if (value === 'both') onChange(other);
+      return;
+    }
+    onChange(on(other) && available[other] ? 'both' : side);
+  };
+  const tags: { side: EyeSide; label: string }[] = [
+    { side: 'right', label: 'Venstre' },
+    { side: 'left', label: 'Høyre' },
+  ];
+  return (
+    <div className="flex items-center gap-1.5">
+      {tags.map(({ side, label }) => {
+        const active = value !== null && on(side);
+        const enabled = Boolean(onChange) && available[side];
+        return (
+          <button
+            key={side}
+            type="button"
+            aria-pressed={active}
+            disabled={!enabled}
+            onClick={() => toggle(side)}
+            title={`${label} side i bildet`}
+            className={`px-2.5 py-1 text-[11.5px] font-semibold rounded-full border transition-colors ${
+              active
+                ? 'bg-[#E59A3C] text-[#0B0D11] border-[#E59A3C]'
+                : enabled
+                  ? 'bg-transparent text-[#8E97A8] border-white/[0.16] hover:text-[#F1F4F8] hover:border-[#E59A3C]/60'
+                  : 'bg-transparent text-[#4B5263] border-white/[0.06] cursor-not-allowed'
+            }`}
+          >
+            {label}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Inspector block for Munnformer: pick a shape, its pixel source, driver range and blending. */
+function MouthShapePanel({
+  pose,
+  lib,
+  selectedId,
+  onSelect,
+  sourceMode,
+  onSourceModeChange,
+  onChangeLibrary,
+}: {
+  pose: BasePose;
+  lib: MouthShapeLibrary;
+  selectedId: string;
+  onSelect: (id: string) => void;
+  sourceMode: boolean;
+  onSourceModeChange: (on: boolean) => void;
+  onChangeLibrary: (fn: (lib: MouthShapeLibrary) => MouthShapeLibrary) => void;
+}) {
+  const shape = lib.shapes.find((s) => s.id === selectedId);
+  const patchShape = (patch: Partial<MouthShapeDef>) =>
+    onChangeLibrary((l) => ({ ...l, shapes: l.shapes.map((s) => (s.id === selectedId ? { ...s, ...patch } : s)) }));
+  const exprSources = (pose.emotionExpressions ?? []).filter((e) => e.targetImage?.imageId);
+  const sourceValue = shape ? (shape.source.kind === 'sheet' ? `sheet:${shape.source.targetId}` : `expr:${shape.source.expressionId}`) : '';
+  const src = shape ? describeShapeSource(pose, shape.source) : null;
+  const inputCls =
+    'w-full bg-[#0B0D11] border border-white/[0.08] rounded-md px-2 py-1 text-[12px] text-[#F1F4F8]';
+  const num = (v: number | undefined) => (v === undefined ? '' : String(Math.round(v * 100)));
+  return (
+    <div className="space-y-2.5">
+      <label className="block space-y-1">
+        <span className="text-[12px] text-[#F1F4F8]">Munnform</span>
+        <select value={selectedId} onChange={(e) => onSelect(e.target.value)} className={inputCls}>
+          {lib.shapes.map((s) => {
+            const d = describeShapeSource(pose, s.source);
+            return (
+              <option key={s.id} value={s.id}>
+                {s.label}
+                {!s.enabled ? ' (av)' : !d.available ? ' (mangler bilde)' : ''}
+              </option>
+            );
+          })}
+          <option value="__classic">Klassisk munnrigg (gammel)</option>
+        </select>
+      </label>
+
+      {!shape ? (
+        <p className="text-[11.5px] leading-snug text-[#8E97A8]">
+          Den gamle munnriggen (9 punkter) brukes bare når en munnform mangler bilde, og for poser uten målark.
+        </p>
+      ) : (
+        <>
+          <p className="text-[11.5px] leading-snug text-[#8E97A8]">
+            Ekte munnpiksler fra et bilde av samme figur, lagt på med ArtMesh. Start 0 % = munnen i ro (felles for alle
+            former), Mål 100 % = maks for denne formen.
+          </p>
+          <div className="grid grid-cols-[1fr_auto] gap-2 items-center">
+            <input
+              value={shape.label}
+              onChange={(e) => patchShape({ label: e.target.value })}
+              className={inputCls}
+              aria-label="Navn på munnform"
+            />
+            <label className="flex items-center gap-1.5 text-[12px] text-[#F1F4F8]">
+              <input
+                type="checkbox"
+                checked={shape.enabled}
+                onChange={() => patchShape({ enabled: !shape.enabled })}
+                className="accent-[#E59A3C] w-4 h-4"
+              />
+              På
+            </label>
+          </div>
+          <label className="block space-y-1">
+            <span className="text-[12px] text-[#F1F4F8]">Pikslene hentes fra</span>
+            <select
+              value={sourceValue}
+              onChange={(e) => {
+                const [kind, id] = e.target.value.split(':');
+                patchShape({ source: kind === 'sheet' ? { kind: 'sheet', targetId: id } : { kind: 'expression', expressionId: id } });
+              }}
+              className={inputCls}
+            >
+              {src && !src.available && <option value={sourceValue}>{src.label} (mangler)</option>}
+              <optgroup label="Målbilder (uttrykk)">
+                {exprSources.map((e) => (
+                  <option key={e.id} value={`expr:${e.id}`}>
+                    {e.name}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Målark (justert)">
+                {pose.targetExpressions.map((t) => (
+                  <option key={t.id} value={`sheet:${t.id}`}>
+                    {t.label}
+                  </option>
+                ))}
+              </optgroup>
+            </select>
+          </label>
+          <div className="space-y-1">
+            <span className="text-[12px] text-[#F1F4F8]">Styres av (Mikromimikk)</span>
+            <div className="grid grid-cols-[1fr_52px_52px] gap-1.5 items-center">
+              <select
+                value={shape.driver.key}
+                onChange={(e) => patchShape({ driver: { ...shape.driver, key: e.target.value as MouthDriverKey } })}
+                className={inputCls}
+              >
+                {(Object.keys(MOUTH_DRIVER_LABELS) as MouthDriverKey[]).map((k) => (
+                  <option key={k} value={k}>
+                    {MOUTH_DRIVER_LABELS[k]}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={num(shape.driver.from)}
+                onChange={(e) => patchShape({ driver: { ...shape.driver, from: Math.min(1, Math.max(0, Number(e.target.value) / 100)) } })}
+                className={inputCls}
+                aria-label="Starter ved (%)"
+                title="Starter ved (%)"
+              />
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={num(shape.driver.to)}
+                onChange={(e) => patchShape({ driver: { ...shape.driver, to: Math.min(1, Math.max(0, Number(e.target.value) / 100)) } })}
+                className={inputCls}
+                aria-label="Full ved (%)"
+                title="Full ved (%)"
+              />
+            </div>
+            <p className="text-[11px] text-[#8E97A8]">
+              Formen starter ved {num(shape.driver.from)} % og er full ved {num(shape.driver.to)} %
+              {shape.driver.fadeFrom !== undefined ? `, og viker for neste form fra ${num(shape.driver.fadeFrom)} %` : ''}.
+              Sterkeste form vinner, så formene krysstoner raskt.
+            </p>
+          </div>
+          <div className="flex items-center p-0.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
+            {[
+              { on: false, label: 'Plassering på figuren' },
+              { on: true, label: 'Kildepunkter i bildet' },
+            ].map((opt) => (
+              <button
+                key={opt.label}
+                type="button"
+                onClick={() => onSourceModeChange(opt.on)}
+                className={`flex-1 px-2 py-1 text-[11.5px] font-medium rounded-[5px] transition-colors ${
+                  sourceMode === opt.on ? 'bg-[#191D26] text-[#F1F4F8]' : 'text-[#8E97A8] hover:text-[#F1F4F8]'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          {sourceMode && (
+            <p className="text-[11px] leading-snug text-[#E59A3C]">
+              Dra punktene til leppekanten i kildebildet: ytre kontur, munnviker og øvre/nedre kant av åpningen.
+            </p>
+          )}
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => {
+                const id = `ms_${Math.random().toString(36).slice(2, 7)}`;
+                onChangeLibrary((l) => ({
+                  ...l,
+                  shapes: [
+                    ...l.shapes,
+                    { ...shape, id, label: `${shape.label} (kopi)`, driver: { ...shape.driver } },
+                  ],
+                }));
+                onSelect(id);
+              }}
+              className="flex-1 px-2 py-1 text-[11.5px] bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-white/[0.08] rounded-md"
+            >
+              Ny form (kopi)
+            </button>
+            <button
+              type="button"
+              disabled={lib.shapes.length <= 1}
+              onClick={() => {
+                const next = lib.shapes.find((s) => s.id !== selectedId);
+                onChangeLibrary((l) => ({ ...l, shapes: l.shapes.filter((s) => s.id !== selectedId) }));
+                if (next) onSelect(next.id);
+              }}
+              className="flex-1 px-2 py-1 text-[11.5px] bg-[#191D26] hover:bg-[#212633] text-[#F1F4F8] border border-white/[0.08] rounded-md disabled:opacity-40"
+            >
+              Slett form
+            </button>
+          </div>
+        </>
+      )}
+      <div className="space-y-1">
+        <div className="flex items-center justify-between text-[12px]">
+          <span className="text-[#F1F4F8]">Myk overgang (hudring)</span>
+          <span className="font-mono tabular-nums text-[11.5px] text-[#E59A3C]">{lib.blendRing.toFixed(2)}×</span>
+        </div>
+        <input
+          type="range"
+          min={1.4}
+          max={2.6}
+          step={0.05}
+          value={lib.blendRing}
+          onChange={(e) => {
+            const v = parseFloat(e.target.value);
+            onChangeLibrary((l) => ({ ...l, blendRing: v }));
+          }}
+          className="studio-slider w-full"
+          aria-label="Myk overgang rundt munnen"
+        />
+      </div>
     </div>
   );
 }

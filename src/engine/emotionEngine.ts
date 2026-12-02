@@ -29,6 +29,9 @@ export const EMOTION_ELEMENT_GROUPS: ElementGroupMeta[] = [
       'eyeSquintRight',
       'eyeWideLeft',
       'eyeWideRight',
+      'eyeLidFlat',
+      'eyeLidTilt',
+      'eyeLowerLidUp',
     ],
   },
   {
@@ -56,6 +59,7 @@ export const EMOTION_ELEMENT_GROUPS: ElementGroupMeta[] = [
       'browInnerUp',
       'browOuterUpLeft',
       'browOuterUpRight',
+      'browCurve',
     ],
   },
   {
@@ -69,6 +73,7 @@ export const EMOTION_ELEMENT_GROUPS: ElementGroupMeta[] = [
       'mouthFrownRight',
       'mouthPressLeft',
       'mouthPressRight',
+      'mouthFunnel',
       'jawOpen',
     ],
   },

@@ -2,7 +2,7 @@ export type WorkspaceTab = 'reference' | 'editor' | 'micromimicry' | 'transition
 
 export type KeyformStage = 'start' | 'mid' | 'target';
 
-export type CalibrationTargetKind = 'blink' | 'heavyLid' | 'gaze' | 'elements' | 'mouth';
+export type CalibrationTargetKind = 'blink' | 'heavyLid' | 'gaze' | 'elements' | 'mouth' | 'mouthShape';
 
 export type EyeSide = 'left' | 'right'; // Anatomical: 'left' = viewer-right, 'right' = viewer-left
 export type EyeSelection = 'right' | 'left' | 'both';
@@ -94,6 +94,64 @@ export interface MouthRig {
   useMidKeyform: boolean;
 }
 
+/**
+ * "O-munn" ArtMesh: the real open mouth from an expression's uploaded target image, deformed by a
+ * mouth mesh onto the figure. Driven by the `mouthFunnel` blendshape (0 = rest mouth, 1 = max).
+ * ArtMesh is the source of truth: points[].start = rest (closed) mouth on the figure, points[].target =
+ * max open mouth on the figure, texturePoints = the same lip points on the target image (pixel source).
+ */
+export interface MouthShapeRig {
+  label: string;
+  /** Emotion expression whose uploaded target image supplies the real mouth pixels */
+  sourceExpressionId: string;
+  /** Lip points on the target image (normalized target-image coordinates), keyed by point id */
+  texturePoints: Record<string, Vec2>;
+  /** start = rest mouth on figure (0 %), optional mid (50 %), target = max open mouth on figure (100 %) */
+  points: KeyformPoint[];
+  triangles: TriangleDef[];
+  useMidKeyform: boolean;
+  /** Size of the soft skin ring around the lips that blends the target pixels into the face (1.4..2.6) */
+  blendRing: number;
+}
+
+/** Blendshape that drives a mouth shape (left/right pairs are averaged). */
+export type MouthDriverKey = 'smile' | 'frown' | 'press' | 'funnel' | 'jawOpen';
+
+/** Where a mouth shape takes its real pixels from. */
+export type MouthShapeSource =
+  | { kind: 'expression'; expressionId: string } // uploaded target image of an emotion expression
+  | { kind: 'sheet'; targetId: string }; // aligned cell of the pose's 3x3 target sheet
+
+/** One mouth shape in the library (e.g. O-munn, åpent smil, trist). */
+export interface MouthShapeDef {
+  id: string;
+  label: string;
+  enabled: boolean;
+  source: MouthShapeSource;
+  /** weight = rise(from..to) × (1 − rise(fadeFrom..fadeTo)) of the driver value above the pose's neutral */
+  driver: { key: MouthDriverKey; from: number; to: number; fadeFrom?: number; fadeTo?: number };
+  /** Lip points on the source image (normalized source-image coordinates) = where the pixels come from */
+  texturePoints: Record<string, Vec2>;
+  /** Lip points on the figure at 100 % (the max limit) */
+  maxPoints: Record<string, Vec2>;
+  /** Optional lip points on the figure at 50 % */
+  midPoints?: Record<string, Vec2>;
+}
+
+/**
+ * Munnformer: library of real mouth shapes sharing one 10-point lip mesh. ArtMesh is the source of
+ * truth for rest/mid/max and texture points; Mikromimikk only drives the weights through blendshapes.
+ */
+export interface MouthShapeLibrary {
+  /** The figure's own mouth at rest (0 %), shared by all shapes */
+  restPoints: Record<string, Vec2>;
+  triangles: TriangleDef[];
+  shapes: MouthShapeDef[];
+  /** Size of the soft skin ring around the lips that blends the shape pixels into the face (1.4..2.6) */
+  blendRing: number;
+  lockedIds?: string[];
+}
+
 export interface ProtectedZone {
   id: string;
   label: string;
@@ -133,9 +191,23 @@ export interface ElementKeyform {
   positions: Record<string, Vec2>;
 }
 
+/** Max brow motion at Mikromimikk value 1.0, set in ArtMesh (fractions of image height). */
+export interface BrowRangeConfig {
+  /** "Indre bryn opp" at 100 %: max lift of the inner brow end */
+  innerLift: number;
+  /** "Ytre bryn opp" at 100 %: max lift of the outer brow end */
+  outerLift: number;
+  /** "Bryn ned" at 100 %: extra lowering on top of the Mål 100 % keyform */
+  extraDown: number;
+  /** "Brynkurve" at 100 %: max inner curl of the S-curve */
+  curve: number;
+}
+
 export interface ElementDriverConfig {
   type: 'none' | 'browRight' | 'browLeft' | 'blendshape';
   blendshapeKey?: BlendshapeKey;
+  /** Brow drivers only: max range calibrated in ArtMesh. Missing = built-in defaults. */
+  browRange?: BrowRangeConfig;
 }
 
 export type ElementParentTarget =
@@ -214,6 +286,9 @@ export type BlendshapeKey =
   | 'eyeSquintRight'
   | 'eyeWideLeft'
   | 'eyeWideRight'
+  | 'eyeLidFlat'
+  | 'eyeLidTilt'
+  | 'eyeLowerLidUp'
   | 'eyeLookInLeft'
   | 'eyeLookOutLeft'
   | 'eyeLookUpLeft'
@@ -227,12 +302,14 @@ export type BlendshapeKey =
   | 'browInnerUp'
   | 'browOuterUpLeft'
   | 'browOuterUpRight'
+  | 'browCurve'
   | 'mouthSmileLeft'
   | 'mouthSmileRight'
   | 'mouthFrownLeft'
   | 'mouthFrownRight'
   | 'mouthPressLeft'
   | 'mouthPressRight'
+  | 'mouthFunnel'
   | 'cheekSquintLeft'
   | 'cheekSquintRight'
   | 'jawOpen';
@@ -415,6 +492,10 @@ export interface BasePose {
     rightBrow: BrowRig; // Retained for backward schema compatibility
     leftBrow: BrowRig;
     mouth: MouthRig;
+    /** @deprecated single O-munn mesh from the first version; migrated into mouthShapes */
+    mouthShape?: MouthShapeRig;
+    /** Munnformer: library of real mouth shapes (ArtMesh → Munnformer). Falls back to the built-in default. */
+    mouthShapes?: MouthShapeLibrary;
     protectedZones: ProtectedZone[];
     /** Universal Z-ordered SceneElements (eyebrows, foreground hair locks, skin reconstruction, etc.) */
     elements: SceneElement[];

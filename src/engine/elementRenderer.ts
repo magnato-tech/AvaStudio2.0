@@ -1,4 +1,4 @@
-import { BasePose, BlendshapeValues, ExpressionRenderOverlay, SceneElement, Vec2 } from '../types/studio';
+import { BasePose, BlendshapeValues, BrowRangeConfig, ExpressionRenderOverlay, SceneElement, Vec2 } from '../types/studio';
 import { LoadedPoseAssets } from './sheetSlicer';
 import { clamp, drawTexturedTriangle, sampleCatmullRom } from './mathMesh';
 import { getElementGroup } from './rigEvaluator';
@@ -327,6 +327,59 @@ function getCachedElementTexture(
  * Computes effective per-element interpolation factor `t` and optional brow-lift offset
  * from MediaPipe BlendshapeValues (used in Micromimicry mode).
  */
+// Max brow lift as a fraction of image height at value 1.0. Inner lift is weighted toward the
+// inner brow end (power curve) so "Indre bryn opp" tilts the brows into a sad/worried shape.
+// These are only DEFAULTS: each brow element can override them in ArtMesh (driver.browRange).
+export const DEFAULT_BROW_RANGE: BrowRangeConfig = {
+  innerLift: 0.034,
+  outerLift: 0.024,
+  // Additional lowering for browDown beyond the mapped Mål 100 % contour (fraction of image height).
+  extraDown: 0.05,
+  curve: 0.03,
+};
+const BROW_FURROW_PULL_PER_DOWN = 0.006 / 0.05;
+const BROW_CURVE_DIP_PER_CURL = 0.007 / 0.03;
+
+const SUBDIV = 6;
+const bary = (P: Vec2[], u: number, v: number): Vec2 => {
+  const k = 1 - u - v;
+  return { x: P[0].x * k + P[1].x * u + P[2].x * v, y: P[0].y * k + P[1].y * u + P[2].y * v };
+};
+
+/** Draws one mesh triangle as SUBDIV^2 sub-triangles, re-evaluating a non-linear offset inside it. */
+function drawSubdividedTriangle(
+  ctx: CanvasRenderingContext2D,
+  src: CanvasImageSource,
+  w: number,
+  h: number,
+  S: Vec2[],
+  D: Vec2[],
+  B: Vec2[],
+  O: Vec2[],
+  offset: (pt: Vec2) => Vec2
+): void {
+  const dst = (u: number, v: number): Vec2 => {
+    const lin = bary(D, u, v);
+    const pre = bary(B, u, v);
+    const off = offset(pre);
+    const linOff = bary(O, u, v);
+    return { x: lin.x + (off.x - linOff.x), y: lin.y + (off.y - linOff.y) };
+  };
+  const n = SUBDIV;
+  const tri = (a: [number, number], b: [number, number], c: [number, number]) => {
+    const s1 = bary(S, a[0], a[1]), s2 = bary(S, b[0], b[1]), s3 = bary(S, c[0], c[1]);
+    const d1 = dst(a[0], a[1]), d2 = dst(b[0], b[1]), d3 = dst(c[0], c[1]);
+    drawTexturedTriangle(ctx, src, s1.x * w, s1.y * h, s2.x * w, s2.y * h, s3.x * w, s3.y * h, d1.x * w, d1.y * h, d2.x * w, d2.y * h, d3.x * w, d3.y * h, 1.15);
+  };
+  for (let i = 0; i < n; i++) {
+    for (let j = 0; j < n - i; j++) {
+      const p = (a: number, b: number): [number, number] => [a / n, b / n];
+      tri(p(i, j), p(i + 1, j), p(i, j + 1));
+      if (i + j < n - 1) tri(p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+    }
+  }
+}
+
 export function computeElementStatesFromBlendshapes(
   elements: SceneElement[],
   values: BlendshapeValues
@@ -340,32 +393,32 @@ export function computeElementStatesFromBlendshapes(
       const blink = side === 'right' ? (values.eyeBlinkRight ?? 0) : (values.eyeBlinkLeft ?? 0);
       const squint = side === 'right' ? (values.eyeSquintRight ?? 0) : (values.eyeSquintLeft ?? 0);
       tMap.set(el.id, clamp(Math.max(blink, squint * 0.56), 0, 1));
-    } else if (el.driver.type === 'browRight') {
-      tMap.set(el.id, clamp(values.browDownRight ?? 0, 0, 1));
+    } else if (el.driver.type === 'browRight' || el.driver.type === 'browLeft') {
+      const isRight = el.driver.type === 'browRight';
+      const down = (isRight ? values.browDownRight : values.browDownLeft) ?? 0;
+      tMap.set(el.id, clamp(down, 0, 1));
       const innerUp = values.browInnerUp ?? 0;
-      const outerUp = values.browOuterUpRight ?? 0;
-      if (innerUp > 0.005 || outerUp > 0.005) {
+      const outerUp = (isRight ? values.browOuterUpRight : values.browOuterUpLeft) ?? 0;
+      const curve = values.browCurve ?? 0;
+      if (innerUp > 0.005 || outerUp > 0.005 || down > 0.005 || curve > 0.005) {
         const bounds = getElementBounds(getSortedKeyforms(el)[0]?.positions ?? {});
+        const range = { ...DEFAULT_BROW_RANGE, ...(el.driver.browRange ?? {}) };
         const spanX = Math.max(0.01, bounds.maxX - bounds.minX);
         extraOffsets.set(el.id, (_ptId, pt) => {
-          // Viewer-left brow: inner = right side (u -> 1), outer = left side (u -> 0)
+          // browRight = viewer-left brow: inner end is its right side. browLeft = viewer-right brow: inner end is its left side.
           const u = clamp((pt.x - bounds.minX) / spanX, 0, 1);
-          const lift = (innerUp * u + outerUp * (1 - u)) * 0.014;
-          return { x: pt.x, y: pt.y - lift };
-        });
-      }
-    } else if (el.driver.type === 'browLeft') {
-      tMap.set(el.id, clamp(values.browDownLeft ?? 0, 0, 1));
-      const innerUp = values.browInnerUp ?? 0;
-      const outerUp = values.browOuterUpLeft ?? 0;
-      if (innerUp > 0.005 || outerUp > 0.005) {
-        const bounds = getElementBounds(getSortedKeyforms(el)[0]?.positions ?? {});
-        const spanX = Math.max(0.01, bounds.maxX - bounds.minX);
-        extraOffsets.set(el.id, (_ptId, pt) => {
-          // Viewer-right brow: inner = left side (u -> 0), outer = right side (u -> 1)
-          const u = clamp((pt.x - bounds.minX) / spanX, 0, 1);
-          const lift = (innerUp * (1 - u) + outerUp * u) * 0.014;
-          return { x: pt.x, y: pt.y - lift };
+          const inner = isRight ? u : 1 - u;
+          // S-curve ("Brynkurve"): inner end curls up, middle dips slightly, outer end stays.
+          const curl = Math.pow(clamp((inner - 0.45) / 0.55, 0, 1), 2);
+          const lift =
+            innerUp * Math.pow(inner, 1.6) * range.innerLift +
+            outerUp * Math.pow(1 - inner, 1.3) * range.outerLift +
+            curve * range.curve * (curl - Math.sin(Math.PI * inner) * BROW_CURVE_DIP_PER_CURL);
+          // Extra lowering on top of the ArtMesh target keyform; inner end drops more and pulls
+          // slightly toward the nose for a furrowed look.
+          const drop = down * (0.55 + 0.45 * inner) * range.extraDown;
+          const pullIn = down * inner * range.extraDown * BROW_FURROW_PULL_PER_DOWN * (isRight ? 1 : -1);
+          return { x: pt.x + pullIn, y: pt.y - lift + drop };
         });
       }
     } else if (el.driver.type === 'blendshape' && el.driver.blendshapeKey) {
@@ -515,8 +568,16 @@ export function renderSceneElements(
   }
 
   // Sort strictly by ascending effective zIndex (zLockedAboveEyelid elements always >= LASH_BOOSTER_MIN_Z)
-  const effectiveZ = (el: SceneElement) =>
-    el.zLockedAboveEyelid ? Math.max(LASH_BOOSTER_MIN_Z, el.zIndex) : el.zIndex;
+  // A brow that is procedurally lifted/curved is drawn above the foreground hair locks,
+  // otherwise a strongly raised brow slides underneath the lock and parts of it disappear.
+  const BROW_LIFTED_Z = 36;
+  const effectiveZ = (el: SceneElement) => {
+    if (el.zLockedAboveEyelid) return Math.max(LASH_BOOSTER_MIN_Z, el.zIndex);
+    if ((el.driver.type === 'browLeft' || el.driver.type === 'browRight') && extraOffsets?.has(el.id)) {
+      return Math.max(el.zIndex, BROW_LIFTED_Z);
+    }
+    return el.zIndex;
+  };
 
   const sortedElements = [...elements]
     .filter((el) =>
@@ -546,10 +607,15 @@ export function renderSceneElements(
 
     // Apply optional extra procedural offset (e.g. browInnerUp / browOuterUp in Micromimicry)
     const offsetFn = extraOffsets?.get(el.id);
+    // Keep pre-offset positions so triangles can be subdivided and the (non-linear) offset
+    // evaluated at interior points too; otherwise strongly curved brows shear apart.
+    const baseCurMap = offsetFn ? new Map(curMap) : undefined;
+    let offMap: Map<string, Vec2> | undefined;
     if (offsetFn) {
       for (const [id, pt] of curMap.entries()) {
         curMap.set(id, offsetFn(id, pt, el));
       }
+      offMap = new Map(curMap);
     }
 
     // Apply per-expression ArtMesh point offsets scaled by this element's group weight
@@ -630,6 +696,14 @@ export function renderSceneElements(
         const sA = startMap.get(tri.a), sB = startMap.get(tri.b), sC = startMap.get(tri.c);
         const dA = curMap.get(tri.a), dB = curMap.get(tri.b), dC = curMap.get(tri.c);
         if (!sA || !sB || !sC || !dA || !dB || !dC) continue;
+        if (offsetFn && baseCurMap && offMap) {
+          const bA = baseCurMap.get(tri.a), bB = baseCurMap.get(tri.b), bC = baseCurMap.get(tri.c);
+          const oA = offMap.get(tri.a), oB = offMap.get(tri.b), oC = offMap.get(tri.c);
+          if (bA && bB && bC && oA && oB && oC) {
+            drawSubdividedTriangle(pCtx, srcCanvas, w, h, [sA, sB, sC], [dA, dB, dC], [bA, bB, bC], [oA, oB, oC], (pt) => offsetFn(tri.a, pt, el));
+            continue;
+          }
+        }
         drawTexturedTriangle(
           pCtx,
           srcCanvas,

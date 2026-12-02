@@ -17,6 +17,8 @@ import {
 import {
   BasePose,
   BlendshapeKey,
+  BlendshapeValues,
+  BrowRangeConfig,
   ElementParentTarget,
   ElementTextureSource,
   EyeSide,
@@ -24,6 +26,7 @@ import {
   Vec2,
 } from '../types/studio';
 import { clamp } from '../engine/mathMesh';
+import { DEFAULT_BROW_RANGE } from '../engine/elementRenderer';
 import { getSortedKeyforms, isOpenVectorElement, LASH_BOOSTER_MIN_Z } from '../engine/elementMesh';
 
 interface ElementInspectorPanelProps {
@@ -45,6 +48,15 @@ interface ElementInspectorPanelProps {
     recordHistory?: boolean
   ) => void;
   onMoveElementZ: (elementId: string, direction: 'up' | 'down') => void;
+  /** New layer order, front-most first. Parent reassigns the existing Z values in that order. */
+  onReorderElements?: (idsTopDown: string[]) => void;
+  /** Brow max-range test preview (shared with the ArtMesh canvas) */
+  previewBrowValues?: Partial<BlendshapeValues> | null;
+  onPreviewBrowValues?: (values: Partial<BlendshapeValues> | null, mode?: 'anim' | 'max') => void;
+  /** 0 = normal (rest), 1 = max; animates while a Test runs */
+  previewBrowPhase?: number;
+  /** Set by the side tags (Venstre/Høyre) at the top of the inspector: both pressed = edit both brows alike */
+  browRangeLinked?: boolean;
   onDuplicateElement: (elementId: string) => void;
   onDeleteElement: (elementId: string) => void;
   onInsertPointOnSelectedEdge: () => void;
@@ -76,6 +88,11 @@ export function ElementInspectorPanel({
   onSyncKeyformsToAll,
   onUpdateElement,
   onMoveElementZ,
+  onReorderElements,
+  previewBrowValues,
+  onPreviewBrowValues,
+  previewBrowPhase = 1,
+  browRangeLinked = true,
   onDuplicateElement,
   onDeleteElement,
   onInsertPointOnSelectedEdge,
@@ -87,6 +104,17 @@ export function ElementInspectorPanel({
 
   // Highest Z-index displayed on top of the layer stack
   const layersTopDown = [...(pose.rig.elements ?? [])].sort((a, b) => b.zIndex - a.zIndex);
+  const [layersOpen, setLayersOpen] = React.useState(false);
+  const [dragId, setDragId] = React.useState<string | null>(null);
+  const [dropIdx, setDropIdx] = React.useState<number | null>(null);
+  const handleDropAt = (targetIdx: number) => {
+    if (!dragId || !onReorderElements) return;
+    const ids = layersTopDown.map((e) => e.id).filter((id) => id !== dragId);
+    const fromIdx = layersTopDown.findIndex((e) => e.id === dragId);
+    const insertAt = targetIdx > fromIdx ? targetIdx - 1 : targetIdx;
+    ids.splice(Math.max(0, Math.min(ids.length, insertAt)), 0, dragId);
+    onReorderElements(ids);
+  };
 
   const sortedKeyforms = selectedElement ? getSortedKeyforms(selectedElement) : [];
   const activeKf =
@@ -141,13 +169,26 @@ export function ElementInspectorPanel({
 
   return (
     <div className="space-y-5">
-      {/* Z-Ordered Element Layer Stack */}
+      {/* Element layer stack (Elementlag), collapsed by default */}
       <section className="space-y-2.5 pb-4 border-b border-white/[0.08]">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-[13px] font-semibold text-[#F1F4F8] flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setLayersOpen((o) => !o)}
+            aria-expanded={layersOpen}
+            className="text-[13px] font-semibold text-[#F1F4F8] flex items-center gap-1.5 hover:text-white"
+          >
+            <span
+              className="inline-block w-3 text-[10px] text-[#8E97A8] transition-transform"
+              style={{ transform: layersOpen ? 'rotate(90deg)' : undefined }}
+              aria-hidden="true"
+            >
+              ▶
+            </span>
             <Layers className="w-3.5 h-3.5 text-[#E59A3C]" aria-hidden="true" />
-            Elementlag (Z-rekkefølge)
-          </h2>
+            Elementlag
+            <span className="text-[11px] font-normal text-[#8E97A8]">({layersTopDown.length})</span>
+          </button>
           <button
             type="button"
             onClick={onStartDrawElement}
@@ -162,8 +203,9 @@ export function ElementInspectorPanel({
           </button>
         </div>
 
+        {layersOpen && (<>
         <p className="text-[11px] text-[#8E97A8] leading-snug">
-          Øverste lag tegnes foran. Originalillustrasjonen forblir alltid uendret nederst.
+          Elementlag: øverste lag tegnes forrest. Dra et lag opp eller ned, eller bruk pilene. Originalillustrasjonen (med øyne og munn) ligger alltid nederst.
         </p>
 
         <div className="space-y-1 max-h-[210px] overflow-y-auto pr-0.5">
@@ -172,6 +214,36 @@ export function ElementInspectorPanel({
             return (
               <div
                 key={el.id}
+                draggable={Boolean(onReorderElements)}
+                onDragStart={(e) => {
+                  setDragId(el.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                }}
+                onDragOver={(e) => {
+                  if (!dragId) return;
+                  e.preventDefault();
+                  const r = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                  setDropIdx(e.clientY < r.top + r.height / 2 ? idx : idx + 1);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (dropIdx !== null) handleDropAt(dropIdx);
+                  setDragId(null);
+                  setDropIdx(null);
+                }}
+                onDragEnd={() => {
+                  setDragId(null);
+                  setDropIdx(null);
+                }}
+                style={{
+                  boxShadow:
+                    dragId && dropIdx === idx
+                      ? 'inset 0 2px 0 #E59A3C'
+                      : dragId && dropIdx === idx + 1 && idx === layersTopDown.length - 1
+                        ? 'inset 0 -2px 0 #E59A3C'
+                        : undefined,
+                  opacity: dragId === el.id ? 0.5 : undefined,
+                }}
                 onClick={() => onSelectElement(el.id)}
                 role="button"
                 tabIndex={0}
@@ -188,11 +260,12 @@ export function ElementInspectorPanel({
                 }`}
               >
                 <span
-                  className={`w-8 shrink-0 text-[10.5px] font-mono tabular-nums ${
+                  title={`Lag ${idx + 1} av ${layersTopDown.length} (1 = forrest). Dra for å flytte.`}
+                  className={`w-6 shrink-0 text-[10.5px] font-mono tabular-nums cursor-grab ${
                     el.zLockedAboveEyelid ? 'text-[#F472B6] font-semibold' : 'text-[#8E97A8]'
                   }`}
                 >
-                  Z{el.zIndex}
+                  ⋮⋮{idx + 1}
                 </span>
 
                 <div className="min-w-0 flex-1">
@@ -200,7 +273,7 @@ export function ElementInspectorPanel({
                   <div className="text-[10.5px] text-[#8E97A8] font-mono tabular-nums">
                     {el.points.length} pkt ·{' '}
                     {el.textureSource === 'vectorLash'
-                      ? 'Lash Booster (Z-låst)'
+                      ? 'Lash Booster (låst øverst)'
                       : el.textureSource === 'localSkinReconstruction'
                         ? 'Hud-lag'
                         : el.protected
@@ -217,7 +290,7 @@ export function ElementInspectorPanel({
                     type="button"
                     onClick={() => onMoveElementZ(el.id, 'up')}
                     disabled={idx === 0}
-                    title="Flytt lenger frem (høyere Z)"
+                    title="Flytt ett lag frem"
                     aria-label="Flytt lenger frem"
                     className="p-1 text-[#8E97A8] hover:text-[#F1F4F8] disabled:opacity-25 rounded"
                   >
@@ -227,7 +300,7 @@ export function ElementInspectorPanel({
                     type="button"
                     onClick={() => onMoveElementZ(el.id, 'down')}
                     disabled={idx === layersTopDown.length - 1}
-                    title="Flytt lenger bak (lavere Z)"
+                    title="Flytt ett lag bak"
                     aria-label="Flytt lenger bak"
                     className="p-1 text-[#8E97A8] hover:text-[#F1F4F8] disabled:opacity-25 rounded"
                   >
@@ -272,6 +345,7 @@ export function ElementInspectorPanel({
             );
           })}
         </div>
+        </>)}
       </section>
 
       {/* Selected Element Properties */}
@@ -417,7 +491,7 @@ export function ElementInspectorPanel({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-semibold text-[#F472B6]">Lash Booster (vektorlag)</span>
                   <span className="font-mono text-[10px] text-[#F472B6]">
-                    Z≥{LASH_BOOSTER_MIN_Z} låst
+                    låst over øyelokk
                   </span>
                 </div>
 
@@ -681,7 +755,7 @@ export function ElementInspectorPanel({
                     selectedElement.id,
                     (el) => {
                       if (val === 'none' || val === 'browRight' || val === 'browLeft') {
-                        return { ...el, driver: { type: val } };
+                        return { ...el, driver: { type: val, browRange: el.driver.browRange } };
                       }
                       const key = val.replace(/^bs:/, '') as BlendshapeKey;
                       return { ...el, driver: { type: 'blendshape', blendshapeKey: key } };
@@ -701,6 +775,115 @@ export function ElementInspectorPanel({
                 ))}
               </select>
             </label>
+
+            {/* Brow max range (Maks utslag): calibrated here, used by Mikromimikk and Player at value 1.0 */}
+            {(selectedElement.driver.type === 'browRight' || selectedElement.driver.type === 'browLeft') && (() => {
+              const range = { ...DEFAULT_BROW_RANGE, ...(selectedElement.driver.browRange ?? {}) };
+              const browIds = (pose.rig.elements ?? [])
+                .filter((x) => x.driver.type === 'browRight' || x.driver.type === 'browLeft')
+                .map((x) => x.id);
+              const setRange = (key: keyof BrowRangeConfig, v: number, commit: boolean) => {
+                const targets = browRangeLinked ? browIds : [selectedElement.id];
+                for (const id of targets) {
+                  onUpdateElement(
+                    id,
+                    (el) => ({
+                      ...el,
+                      driver: {
+                        ...el.driver,
+                        browRange: { ...DEFAULT_BROW_RANGE, ...(el.driver.browRange ?? {}), [key]: v },
+                      },
+                    }),
+                    commit
+                  );
+                }
+              };
+              const rows: Array<{
+                key: keyof BrowRangeConfig;
+                label: string;
+                max: number;
+                test: Partial<BlendshapeValues>;
+              }> = [
+                { key: 'innerLift', label: 'Indre bryn opp', max: 0.08, test: { browInnerUp: 1 } },
+                { key: 'outerLift', label: 'Ytre bryn opp', max: 0.08, test: { browOuterUpLeft: 1, browOuterUpRight: 1 } },
+                { key: 'extraDown', label: 'Bryn ned (ekstra etter Mål 100 %)', max: 0.1, test: { browDownLeft: 1, browDownRight: 1 } },
+                { key: 'curve', label: 'Brynkurve (S-form)', max: 0.08, test: { browCurve: 1 } },
+              ];
+              const isTesting = (test: Partial<BlendshapeValues>) =>
+                !!previewBrowValues &&
+                Object.keys(test).every((k) => (previewBrowValues as Record<string, number>)[k] === 1) &&
+                Object.keys(previewBrowValues).length === Object.keys(test).length;
+              return (
+                <div className="space-y-2 p-2.5 bg-[#0B0D11] border border-white/[0.08] rounded-md">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[12px] font-semibold text-[#F1F4F8]">Maks utslag (bryn)</span>
+                    <span className="text-[10.5px] text-[#E59A3C]">
+                      {browRangeLinked ? 'Begge bryn' : 'Bare dette brynet'}
+                    </span>
+                  </div>
+                  <p className="text-[10.5px] text-[#6B7385] leading-snug">
+                    Hvor langt brynet flytter seg når parameteren står på 100 % i Mikromimikk. «Test» veksler brynet
+                    mellom normal (i ro) og maks for akkurat den justeringen. Mens du drar en glidebryter står
+                    brynet på maks.
+                  </p>
+                  {previewBrowValues && (
+                    <div className="flex items-center gap-2 text-[10.5px] text-[#8E97A8]">
+                      <span>Normal</span>
+                      <div className="relative flex-1 h-1.5 rounded bg-white/[0.08]">
+                        <div
+                          className="absolute top-0 left-0 h-1.5 rounded bg-[#E59A3C]"
+                          style={{ width: `${Math.round(previewBrowPhase * 100)}%` }}
+                        />
+                      </div>
+                      <span>Maks</span>
+                    </div>
+                  )}
+                  {rows.map((row) => {
+                    const testing = isTesting(row.test);
+                    return (
+                      <div key={row.key} className="space-y-0.5">
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="text-[#F1F4F8]/90 truncate">{row.label}</span>
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            <span className="font-mono tabular-nums text-[#F1F4F8]">
+                              {(range[row.key] * 100).toFixed(1)} %
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => onPreviewBrowValues?.(testing ? null : row.test, 'anim')}
+                              className={`px-1.5 py-0.5 text-[10px] rounded border ${
+                                testing
+                                  ? 'bg-[#E59A3C] text-[#0B0D11] border-[#E59A3C]'
+                                  : 'text-[#8E97A8] border-white/[0.12] hover:text-[#F1F4F8]'
+                              }`}
+                            >
+                              {testing ? 'Stopp' : 'Test'}
+                            </button>
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={row.max}
+                          step={0.001}
+                          value={range[row.key]}
+                          onChange={(e) => {
+                            setRange(row.key, Number(e.target.value), false);
+                            // Show the motion while dragging so the change is visible right away
+                            onPreviewBrowValues?.(row.test, 'max');
+                          }}
+                          onMouseUp={(e) => setRange(row.key, Number((e.target as HTMLInputElement).value), true)}
+                          onDoubleClick={() => setRange(row.key, DEFAULT_BROW_RANGE[row.key], true)}
+                          className="studio-slider w-full"
+                          aria-label={`Maks utslag ${row.label}`}
+                        />
+                      </div>
+                    );
+                  })}
+                  <p className="text-[10px] text-[#6B7385]">% av bildehøyden. Dobbeltklikk en glidebryter for standardverdi.</p>
+                </div>
+              );
+            })()}
 
             {/* Parent-Child Binding (Layer Lock: e.g. eyelashes -> eyelid, catchlight -> iris, hair -> head) */}
             <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
@@ -739,7 +922,7 @@ export function ElementInspectorPanel({
                   <option value="eyelidLeft">Øyelokk høyre (bilde)</option>
                   <option value="irisRight">Iris venstre (bilde – f.eks. lysrefleks)</option>
                   <option value="irisLeft">Iris høyre (bilde – f.eks. lysrefleks)</option>
-                  <option value="element">Annet lag i Z-listen…</option>
+                  <option value="element">Annet elementlag…</option>
                 </select>
               </label>
 
@@ -766,7 +949,7 @@ export function ElementInspectorPanel({
                       .filter((x) => x.id !== selectedElement.id)
                       .map((x) => (
                         <option key={x.id} value={x.id}>
-                          {x.name} (Z{x.zIndex})
+                          {x.name}
                         </option>
                       ))}
                   </select>

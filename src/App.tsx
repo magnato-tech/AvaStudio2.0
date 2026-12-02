@@ -68,11 +68,78 @@ const LEGACY_HAIR_LOCK_R_CONTOUR: Record<string, { x: number; y: number }> = {
  * Ensures static foreground/background elements (driver.type === 'none', such as hair locks)
  * share the user's edited contour across ALL keyforms and poses, and re-triangulates cleanly.
  */
-function syncStaticElementsAcrossProject(proj: CharacterProject): {
+/**
+ * One-time fix for Sofie Pose A brow rig (applied on load when the old contours are detected):
+ * - brow contours only covered the upper half of the brow hair -> lower half stayed behind as a
+ *   "double brow" when brows moved; lower edge points are moved down to the real brow bottom
+ *   (also on the matching skin reconstruction layers).
+ * - the hair lock over the viewer-left brow included forehead skin, hiding a raised brow.
+ */
+const BROW_FIX: Record<string, { probeIndex: number; probeY: number; shifts: Record<number, number> }> = {
+  el_brow_r: { probeIndex: 7, probeY: 0.371, shifts: { 6: 0.007, 7: 0.007, 8: 0.007, 9: 0.007, 10: 0.005, 11: 0.003 } },
+  el_brow_l: { probeIndex: 9, probeY: 0.37, shifts: { 5: 0.002, 6: 0.006, 7: 0.007, 8: 0.009, 9: 0.01 } },
+};
+const SKIN_FOR_BROW: Record<string, string> = { el_brow_r: 'el_skin_brow_r', el_brow_l: 'el_skin_brow_l' };
+const HAIR_LOCK_R_FIX: Record<string, { x: number; y: number }> = {
+  el_hair_lock_r_p9: { x: 0.471, y: 0.352 },
+  el_hair_lock_r_p10: { x: 0.462, y: 0.343 },
+  el_hair_lock_r_p11: { x: 0.432, y: 0.343 },
+  el_hair_lock_r_p12: { x: 0.41, y: 0.355 },
+};
+
+function migrateBrowRig(proj: CharacterProject): { project: CharacterProject; changed: boolean } {
+  let changed = false;
+  const poses = proj.poses.map((pose) => {
+    if (pose.id !== 'pose_a_contact' || !pose.rig.elements?.length) return pose;
+    const els = pose.rig.elements;
+    const toShift = new Map<string, Record<number, number>>();
+    for (const [browId, fix] of Object.entries(BROW_FIX)) {
+      const brow = els.find((e) => e.id === browId);
+      const probePt = brow?.points[fix.probeIndex];
+      const y = probePt ? brow!.keyforms[0]?.positions[probePt.id]?.y : undefined;
+      if (y !== undefined && Math.abs(y - fix.probeY) < 0.0006) {
+        toShift.set(browId, fix.shifts);
+        toShift.set(SKIN_FOR_BROW[browId], fix.shifts);
+      }
+    }
+    const hair = els.find((e) => e.id === 'el_hair_lock_r');
+    const hairNeedsFix = Boolean(
+      hair && Math.abs((hair.keyforms[0]?.positions['el_hair_lock_r_p11']?.y ?? 0) - 0.356) < 0.0006
+    );
+    if (toShift.size === 0 && !hairNeedsFix) return pose;
+    changed = true;
+    const nextEls = els.map((el) => {
+      const sh = toShift.get(el.id);
+      const isHair = el.id === 'el_hair_lock_r' && hairNeedsFix;
+      if (!sh && !isHair) return el;
+      const keyforms = el.keyforms.map((kf) => {
+        const positions = structuredClone(kf.positions);
+        el.points.forEach((pt, i) => {
+          const cur = positions[pt.id];
+          if (!cur) return;
+          if (sh?.[i]) positions[pt.id] = { x: cur.x, y: Number((cur.y + sh[i]).toFixed(4)) };
+          if (isHair && HAIR_LOCK_R_FIX[pt.id]) positions[pt.id] = { ...HAIR_LOCK_R_FIX[pt.id] };
+        });
+        return { ...kf, positions };
+      });
+      return {
+        ...el,
+        keyforms,
+        triangles: triangulateElementContour(el.points.map((p) => p.id), keyforms[0].positions),
+      };
+    });
+    return { ...pose, rig: { ...pose.rig, elements: nextEls } };
+  });
+  return changed ? { project: { ...proj, poses, updatedAt: new Date().toISOString() }, changed } : { project: proj, changed };
+}
+
+function syncStaticElementsAcrossProject(inputProj: CharacterProject): {
   project: CharacterProject;
   changed: boolean;
 } {
-  let changed = false;
+  const migrated = migrateBrowRig(inputProj);
+  const proj = migrated.project;
+  let changed = migrated.changed;
   const nextPoses = proj.poses.map((pose) => {
     const elements = pose.rig.elements ?? [];
     let poseChanged = false;

@@ -545,10 +545,11 @@ export function createDefaultSceneElements(): SceneElement[] {
     { x: 0.495, y: 0.358 },
     { x: 0.489, y: 0.359 },
     { x: 0.481, y: 0.359 },
-    { x: 0.468, y: 0.355 },
-    { x: 0.460, y: 0.353 },
-    { x: 0.432, y: 0.356 },
-    { x: 0.402, y: 0.362 },
+    // Lower edge lifted off the skin above the brow so a raised brow is not hidden by static skin
+    { x: 0.471, y: 0.352 },
+    { x: 0.462, y: 0.343 },
+    { x: 0.432, y: 0.343 },
+    { x: 0.410, y: 0.355 },
     { x: 0.382, y: 0.373 },
   ];
 
